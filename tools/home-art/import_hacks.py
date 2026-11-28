@@ -17,7 +17,8 @@ are never put on a cart by themselves. HACKS.extra.json lists these keys per sys
 The images stay in the repository they come from, at the commit the manifest names, or in
 hack-labels/own for labels made for slot.; each is checked by SHA-1, with the permission and
 credits the manifest records (HACKS.about.json). Each is trimmed to its opaque part, never cut
-further, scaled to at most 960 pixels wide and stored as PNG, named by its SHA-1.
+further, its transparent corners filled with its own edge colours (the app shows them black),
+scaled to at most 960 pixels wide and stored as PNG, named by its SHA-1.
 """
 import argparse
 import hashlib
@@ -29,6 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 MANIFEST = Path(__file__).parent / 'hack-labels' / 'manifest.json'
@@ -76,8 +78,44 @@ def fetch(url):
         return r.read()
 
 
+def fill_edges(im, pale_band=0, pale=90, corner=0.08):
+    """`im` made opaque: each transparent pixel takes the mean colour of its opaque neighbours,
+    ring after ring from the inside out, so rounded corners carry on the label's own colours
+    (the app shows a transparent pixel as black). Pale pixels in the corners (squares of
+    `corner` times the shorter side) count as transparent too: what a scan or a drawing kept
+    of the white paper around a rounded label. With `pale_band`, so do pale pixels that near
+    any border."""
+    px = np.array(im.convert('RGBA')).astype(np.float64)
+    rgb, known = px[..., :3], px[..., 3] >= 255
+    h, w = known.shape
+    paper = np.zeros(known.shape, bool)
+    c = max(1, round(corner * min(w, h)))
+    for ys in (slice(0, c), slice(h - c, h)):
+        for xs in (slice(0, c), slice(w - c, w)):
+            paper[ys, xs] = True
+    if pale_band:
+        paper[:pale_band] = paper[-pale_band:] = True
+        paper[:, :pale_band] = paper[:, -pale_band:] = True
+    known &= ~(paper & (rgb.min(axis=2) > pale))
+    if not known.any():
+        raise ValueError('nothing opaque to fill from')
+    while not known.all():
+        acc = np.zeros_like(rgb)
+        n = np.zeros(known.shape)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    k = np.roll(np.roll(known, dy, 0), dx, 1)
+                    acc += np.roll(np.roll(rgb, dy, 0), dx, 1) * k[..., None]
+                    n += k
+        grow = ~known & (n > 0)
+        rgb[grow] = acc[grow] / n[grow][:, None]
+        known |= grow
+    return Image.fromarray(rgb.round().clip(0, 255).astype(np.uint8), 'RGB')
+
+
 def prepare(body):
-    """The label as stored: its opaque part, at most MAX_WIDTH wide, as PNG."""
+    """The label as stored: its opaque part, corners filled, at most MAX_WIDTH wide, as PNG."""
     with Image.open(io.BytesIO(body)) as im:
         im = im.convert('RGBA')
     alpha = im.getchannel('A')
@@ -85,8 +123,7 @@ def prepare(body):
         box = alpha.point(lambda v: 255 if v > 8 else 0).getbbox()
         if box:
             im = im.crop(box)
-    if im.getchannel('A').getextrema() == (255, 255):
-        im = im.convert('RGB')
+    im = fill_edges(im)
     if im.width > MAX_WIDTH:
         im = im.resize((MAX_WIDTH, round(im.height * MAX_WIDTH / im.width)), Image.LANCZOS)
     buf = io.BytesIO()

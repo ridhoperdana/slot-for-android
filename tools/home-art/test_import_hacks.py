@@ -59,6 +59,16 @@ class HackLabelTests(unittest.TestCase):
             self.assertEqual((960, 480), out.size)
             self.assertEqual('RGB', out.mode)
 
+    def test_rounded_corners_take_the_label_colour(self):
+        im = Image.new('RGBA', (400, 200), (0, 0, 0, 0))
+        from PIL import ImageDraw
+        ImageDraw.Draw(im).rounded_rectangle((0, 0, 399, 199), 30, fill=(200, 30, 30, 255))
+        buf = io.BytesIO()
+        im.save(buf, 'PNG')
+        with Image.open(io.BytesIO(import_hacks.prepare(buf.getvalue()))) as out:
+            self.assertEqual('RGB', out.mode)
+            self.assertEqual((200, 30, 30), out.getpixel((0, 0)))
+
 
 class ExtraKeyTests(unittest.TestCase):
     def test_search_entries_are_reserved_stable_and_replaced(self):
@@ -92,6 +102,15 @@ class ExtraKeyTests(unittest.TestCase):
 
 
 class LabelFixTests(unittest.TestCase):
+    def test_an_earlier_cleaned_copy_is_swapped_too(self):
+        fixes = json.loads((HERE / 'label-fixes' / 'manifest.json').read_text(encoding='utf-8'))
+        was = fixes[0]['was'][0]
+        with tempfile.TemporaryDirectory() as out:
+            out = Path(out)
+            (out / 'GBA.json').write_text(json.dumps({'31554C22': [['support-texture', 'us', was]]}))
+            self.assertEqual(1, fix_labels.apply(out))
+            self.assertNotEqual(was, json.loads((out / 'GBA.json').read_text())['31554C22'][0][2])
+
     def test_fix_replaces_every_entry_naming_the_old_file(self):
         fixes = json.loads((HERE / 'label-fixes' / 'manifest.json').read_text(encoding='utf-8'))
         old = fixes[0]['replaces']

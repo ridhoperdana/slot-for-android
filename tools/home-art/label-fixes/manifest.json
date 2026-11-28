@@ -2,7 +2,10 @@
  {
   "replaces": "files/e1/e1ae616f570850e42950429c9f907db00032af89.webp",
   "image": "firered-usa.png",
-  "sha1": "336c8e00b15d066b9f321acbe6ea88926140b52e",
-  "why": "Pokemon FireRed (USA, Europe): ScreenScraper's scan kept the white paper around its rounded corners; cleared with clear_border.py."
+  "sha1": "5c243dcae428883352e230dc8f6a732f0d3b8c0d",
+  "why": "Pokemon FireRed (USA, Europe): ScreenScraper's scan kept the white paper around its rounded corners; cleared with clear_border.py. Its edge is then filled with the label's own colours (fill_edges.py), so it stays opaque: the app shows transparent pixels as black.",
+  "was": [
+   "files/33/336c8e00b15d066b9f321acbe6ea88926140b52e.png"
+  ]
  }
 ]

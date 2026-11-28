@@ -27,7 +27,8 @@ def apply(out, fixes=FIXES):
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(body)
-        swap[fix['replaces']] = rel
+        for old in [fix['replaces']] + fix.get('was', []):  # 'was': earlier cleaned copies
+            swap[old] = rel
     changed = 0
     for index_path in sorted(out.glob('*.json')):
         if index_path.name.endswith(('.names.json', '.about.json')):
