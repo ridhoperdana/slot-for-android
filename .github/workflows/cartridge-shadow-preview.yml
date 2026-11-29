@@ -1,0 +1,28 @@
+name: Cartridge shadow preview
+on:
+  push:
+    branches: ['preview/cartridge-shadows']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.96'
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa EGL
+        run: bash .github/scripts/apt-install.sh libegl-dev libgl1-mesa-dri
+      - name: Render actual slot. carousel with and without contact shadows
+        run: SHADOW_PREVIEW_DIR="$RUNNER_TEMP/cartridge-shadows" cargo test --locked -p slot-ui --test cartridge_shadow_preview -- --nocapture
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cartridge-shadow-comparisons
+          path: ${{ runner.temp }}/cartridge-shadows/*.png
+          if-no-files-found: error
