@@ -19,11 +19,11 @@ fn upload(gpu: &mut Compositor, face: &CartFace) -> TexId {
     gpu.create_texture(w,h,&face.rgba)
 }
 
-// V3: broad, low-contrast contact shadow, strictly within the base width.
+// V4: retain V3 exactly for flat-base carts; soften the rounded GB/GBC/PICO-8 bases.
 const SW: u32=256;
 const SH: u32=64;
 fn smooth(t:f32)->f32 { let t=t.clamp(0.0,1.0); t*t*(3.0-2.0*t) }
-fn contact_shadow()->Vec<u8> {
+fn contact_shadow(rounded: bool)->Vec<u8> {
     let mut rgba=vec![0u8;(SW*SH*4) as usize];
     for y in 0..SH {
         let v=y as f32/(SH-1) as f32;
@@ -34,14 +34,19 @@ fn contact_shadow()->Vec<u8> {
             let u=x as f32/(SW-1) as f32;
             let edge=u.min(1.0-u);
             // Broad, almost flat across the base: soften only the very ends.
-            let horizontal=smooth(edge/(0.024+0.014*v));
-            rgba[((y*SW+x)*4+3) as usize]=(255.0*0.34*horizontal*vertical).round() as u8;
+            let horizontal=if rounded {
+                // Fade the last few percent of the base more gently, without
+                // dark tips under the rounded corners of GB/GBC/PICO-8.
+                smooth(edge/(0.058+0.025*v))
+            } else { smooth(edge/(0.024+0.014*v)) };
+            let opacity=if rounded {0.30} else {0.34};
+            rgba[((y*SW+x)*4+3) as usize]=(255.0*opacity*horizontal*vertical).round() as u8;
         }
     }
     rgba
 }
 // Read the actual bottom bounds; the existing silhouette is never drawn.
-fn base_bounds(mask:&CartFace)->(f32,f32,f32) {
+fn base_bounds(mask:&CartFace,rounded:bool)->(f32,f32,f32) {
     let (mw,mh)=mask.texels();
     let mut bottom=0;
     for y in 0..mh {
@@ -49,7 +54,10 @@ fn base_bounds(mask:&CartFace)->(f32,f32,f32) {
     }
     assert!(bottom>0);
     let mut left=mw; let mut right=0;
-    for y in bottom.saturating_sub((mh/16).max(1))..bottom {
+    // Round-corner shells use the lowest 2% rather than the widest
+    // part of the last 6.25%; this avoids extending into their cut corners.
+    let band=if rounded {(mh/50).max(1)} else {(mh/16).max(1)};
+    for y in bottom.saturating_sub(band)..bottom {
         for x in 0..mw {
             if mask.rgba[((y*mw+x)*4+3) as usize]>127 {left=left.min(x);right=right.max(x+1);}
         }
@@ -84,6 +92,9 @@ fn export_cartridge_shadow_comparison() {
         Scene {name:"gba-dark",platform:Platform::Gba,shelf:0,theme:MosaicTheme::Dark,
             names:["Golden Sun (USA)","Metroid Fusion (USA)","Pokemon Emerald (USA)","Wario Land 4 (USA)","Mario Kart (USA)"],
             bars:["assets/slot_back_gba_dark.png","assets/slot_front_gba_dark.png"]},
+        Scene {name:"gb-original",platform:Platform::Gb,shelf:1,theme:MosaicTheme::Original,
+            names:["Super Mario Land (World)","Tetris (World)","Kirby's Dream Land (USA, Europe)","Donkey Kong (World)","Wario Land (World)"],
+            bars:["assets/slot_back_gb.png","assets/slot_front_gb.png"]},
         Scene {name:"gbc-light",platform:Platform::Gbc,shelf:2,theme:MosaicTheme::Light,
             names:["Wario Land 3 (USA)","Pokemon Gold (USA)","Pokemon Crystal (USA)","Pokemon Silver (USA)","Shantae (USA)"],
             bars:["assets/slot_back_gbc_light.png","assets/slot_front_gbc_light.png"]},
@@ -115,7 +126,8 @@ fn export_cartridge_shadow_comparison() {
         }).collect());
         let mut faces = Vec::new();
         let mut shadows = Vec::new();
-        let shadow_tex = gpu.create_texture(SW,SH,&contact_shadow());
+        let rounded=matches!(scene.platform,Platform::Gb|Platform::Gbc|Platform::Pico8);
+        let shadow_tex = gpu.create_texture(SW,SH,&contact_shadow(rounded));
         for cart in &shelf.carts {
             let face = slot_ui::cart_face_with_material(cart,None);
             let tex = upload(&mut gpu,&face);
@@ -124,7 +136,7 @@ fn export_cartridge_shadow_comparison() {
                 Body::Gb(shell) => slot_ui::gb_cart_shadow(shell),
                 Body::Home(mould) => slot_ui::home_cart_shadow(mould),
             };
-            let (left,right,bottom) = base_bounds(&mask);
+            let (left,right,bottom) = base_bounds(&mask,rounded);
             shadows.push((tex,left,right,bottom));
             faces.push(tex);
         }
@@ -144,7 +156,7 @@ fn export_cartridge_shadow_comparison() {
                     if let Draw::Tex{x,y,w,h,tex,alpha}=*draw {
                         if let Some(&(_,left,right,bottom))=shadows.iter().find(|p|p.0==tex) {
                             let base=w*(right-left);
-                            let inset=base*0.0025;
+                            let inset=base*if rounded {0.012} else {0.0025};
                             let shadow_w=base-2.0*inset;
                             // A longer, fainter tail avoids the hard narrow dark band of v2.
                             let shadow_h=(base*0.073).clamp(9.0,24.0);
