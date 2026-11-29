@@ -19,20 +19,23 @@ fn upload(gpu: &mut Compositor, face: &CartFace) -> TexId {
     gpu.create_texture(w,h,&face.rgba)
 }
 
-// One reusable contact-shadow texture, strictly within the base width.
+// V3: broad, low-contrast contact shadow, strictly within the base width.
 const SW: u32=256;
-const SH: u32=48;
+const SH: u32=64;
 fn smooth(t:f32)->f32 { let t=t.clamp(0.0,1.0); t*t*(3.0-2.0*t) }
 fn contact_shadow()->Vec<u8> {
     let mut rgba=vec![0u8;(SW*SH*4) as usize];
     for y in 0..SH {
         let v=y as f32/(SH-1) as f32;
-        let vertical=(1.0-smooth(v)).powf(1.7);
+        // Soft Gaussian-like falloff, with a fully transparent last row.
+        let tail=(-5.0f32).exp();
+        let vertical=(((-5.0*v*v).exp()-tail)/(1.0-tail)).clamp(0.0,1.0);
         for x in 0..SW {
             let u=x as f32/(SW-1) as f32;
             let edge=u.min(1.0-u);
-            let horizontal=smooth((edge-0.045*v)/(0.055+0.07*v));
-            rgba[((y*SW+x)*4+3) as usize]=(255.0*0.43*horizontal*vertical).round() as u8;
+            // Broad, almost flat across the base: soften only the very ends.
+            let horizontal=smooth(edge/(0.024+0.014*v));
+            rgba[((y*SW+x)*4+3) as usize]=(255.0*0.34*horizontal*vertical).round() as u8;
         }
     }
     rgba
@@ -141,9 +144,10 @@ fn export_cartridge_shadow_comparison() {
                     if let Draw::Tex{x,y,w,h,tex,alpha}=*draw {
                         if let Some(&(_,left,right,bottom))=shadows.iter().find(|p|p.0==tex) {
                             let base=w*(right-left);
-                            let inset=base*0.015;
+                            let inset=base*0.0025;
                             let shadow_w=base-2.0*inset;
-                            let shadow_h=(base*0.055).clamp(7.0,18.0);
+                            // A longer, fainter tail avoids the hard narrow dark band of v2.
+                            let shadow_h=(base*0.073).clamp(9.0,24.0);
                             let shadow_x=x+w*left+inset;
                             let shadow_y=y+h*bottom;
                             assert!(shadow_x>=x && shadow_x+shadow_w<=x+w+0.001);
