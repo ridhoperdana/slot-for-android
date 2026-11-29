@@ -19,40 +19,40 @@ fn upload(gpu: &mut Compositor, face: &CartFace) -> TexId {
     gpu.create_texture(w,h,&face.rgba)
 }
 
-// Blur the existing mould mask, not the label or the coloured shell.
-// Restrict the visible shadow to the bottom edge (including clear shells).
-// Padding is outside the cartridge so the blur is not clipped.
-const PAD: usize = 14;
-const OFFSET: usize = 5;
-fn contact_shadow(mask: &CartFace) -> (Vec<u8>,u32,u32) {
-    let (mw,mh) = mask.texels();
-    let (mw,mh) = (mw as usize,mh as usize);
-    let (w,h) = (mw+2*PAD,mh+2*PAD);
-    let mut a = vec![0.0f32; w*h];
-    for y in 0..mh {
-        for x in 0..mw {
-            a[(y+PAD+OFFSET)*w+x+PAD] = mask.rgba[(y*mw+x)*4+3] as f32;
+// One reusable contact-shadow texture, strictly within the base width.
+const SW: u32=256;
+const SH: u32=48;
+fn smooth(t:f32)->f32 { let t=t.clamp(0.0,1.0); t*t*(3.0-2.0*t) }
+fn contact_shadow()->Vec<u8> {
+    let mut rgba=vec![0u8;(SW*SH*4) as usize];
+    for y in 0..SH {
+        let v=y as f32/(SH-1) as f32;
+        let vertical=(1.0-smooth(v)).powf(1.7);
+        for x in 0..SW {
+            let u=x as f32/(SW-1) as f32;
+            let edge=u.min(1.0-u);
+            let horizontal=smooth((edge-0.045*v)/(0.055+0.07*v));
+            rgba[((y*SW+x)*4+3) as usize]=(255.0*0.43*horizontal*vertical).round() as u8;
         }
     }
-    let kernel: Vec<f32> = (-10i32..=10).map(|d| (-(d*d) as f32/(2.0*3.4*3.4)).exp()).collect();
-    let sum: f32 = kernel.iter().sum();
-    let mut b = vec![0.0f32; w*h];
-    for y in 0..h { for x in 0..w {
-        b[y*w+x] = kernel.iter().enumerate().map(|(i,k)| {
-            let xx = x as isize+i as isize-10;
-            if xx>=0 && xx<w as isize { a[y*w+xx as usize]*k/sum } else { 0.0 }
-        }).sum();
-    }}
-    let mut rgba = vec![0u8;w*h*4];
-    for y in mh+PAD-2..h { for x in 0..w {
-        let v: f32 = kernel.iter().enumerate().map(|(i,k)| {
-            let yy = y as isize+i as isize-10;
-            if yy>=0 && yy<h as isize { b[yy as usize*w+x]*k/sum } else { 0.0 }
-        }).sum();
-        let fade = ((y-(mh+PAD-2)) as f32/2.0).min(1.0);
-        rgba[(y*w+x)*4+3]=(v*0.36*fade).round().clamp(0.0,255.0) as u8;
-    }}
-    (rgba,w as u32,h as u32)
+    rgba
+}
+// Read the actual bottom bounds; the existing silhouette is never drawn.
+fn base_bounds(mask:&CartFace)->(f32,f32,f32) {
+    let (mw,mh)=mask.texels();
+    let mut bottom=0;
+    for y in 0..mh {
+        if (0..mw).any(|x|mask.rgba[((y*mw+x)*4+3) as usize]>127) {bottom=y+1;}
+    }
+    assert!(bottom>0);
+    let mut left=mw; let mut right=0;
+    for y in bottom.saturating_sub((mh/16).max(1))..bottom {
+        for x in 0..mw {
+            if mask.rgba[((y*mw+x)*4+3) as usize]>127 {left=left.min(x);right=right.max(x+1);}
+        }
+    }
+    assert!(right>left);
+    (left as f32/mw as f32,right as f32/mw as f32,bottom as f32/mh as f32)
 }
 
 fn asset(root: &Path, gpu: &mut Compositor, path: &str) -> TexId {
@@ -63,7 +63,7 @@ fn asset(root: &Path, gpu: &mut Compositor, path: &str) -> TexId {
 
 struct Scene {
     name: &'static str, platform: Platform, shelf: usize, theme: MosaicTheme,
-    names: [&'static str;3], bars: [&'static str;2],
+    names: [&'static str;5], bars: [&'static str;2],
 }
 
 #[test]
@@ -73,20 +73,26 @@ fn export_cartridge_shadow_comparison() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scenes = [
         Scene {name:"snes-original",platform:Platform::Snes,shelf:4,theme:MosaicTheme::Original,
-            names:["Super Mario World (USA)","Ninja Gaiden Trilogy (USA)","Super Metroid (USA)"],
+            names:["Super Mario Kart (USA)","Super Mario World (USA)","Ninja Gaiden Trilogy (USA)","Super Metroid (USA)","F-Zero (USA)"],
             bars:["assets/home/slot_back_snes.png","assets/home/slot_front_snes.png"]},
         Scene {name:"pico8-original",platform:Platform::Pico8,shelf:12,theme:MosaicTheme::Original,
-            names:["Alpaca","Breakout Hero","Splore"],
+            names:["Celeste","Alpaca","Breakout Hero","Splore","Pico Racer"],
             bars:["assets/home/slot_back_p8.png","assets/home/slot_front_p8.png"]},
         Scene {name:"gba-dark",platform:Platform::Gba,shelf:0,theme:MosaicTheme::Dark,
-            names:["Metroid Fusion (USA)","Pokemon Emerald (USA)","Wario Land 4 (USA)"],
+            names:["Golden Sun (USA)","Metroid Fusion (USA)","Pokemon Emerald (USA)","Wario Land 4 (USA)","Mario Kart (USA)"],
             bars:["assets/slot_back_gba_dark.png","assets/slot_front_gba_dark.png"]},
         Scene {name:"gbc-light",platform:Platform::Gbc,shelf:2,theme:MosaicTheme::Light,
-            names:["Pokemon Gold (USA)","Pokemon Crystal (USA)","Pokemon Silver (USA)"],
+            names:["Wario Land 3 (USA)","Pokemon Gold (USA)","Pokemon Crystal (USA)","Pokemon Silver (USA)","Shantae (USA)"],
             bars:["assets/slot_back_gbc_light.png","assets/slot_front_gbc_light.png"]},
         Scene {name:"neogeo-dark",platform:Platform::NeoGeo,shelf:13,theme:MosaicTheme::Dark,
-            names:["Metal Slug","Metal Slug 2","Metal Slug X"],
+            names:["Samurai Shodown","Metal Slug","Metal Slug 2","Metal Slug X","King of Fighters 98"],
             bars:["assets/home/slot_back_neogeo_dark.png","assets/home/slot_front_neogeo_dark.png"]},
+        Scene {name:"snes-oled",platform:Platform::Snes,shelf:4,theme:MosaicTheme::Oled,
+            names:["Super Mario Kart (USA)","Super Mario World (USA)","Ninja Gaiden Trilogy (USA)","Super Metroid (USA)","F-Zero (USA)"],
+            bars:["assets/home/slot_back_snes_dark.png","assets/home/slot_front_snes_dark.png"]},
+        Scene {name:"pico8-oled",platform:Platform::Pico8,shelf:12,theme:MosaicTheme::Oled,
+            names:["Celeste","Alpaca","Breakout Hero","Splore","Pico Racer"],
+            bars:["assets/home/slot_back_p8_dark.png","assets/home/slot_front_p8_dark.png"]},
     ];
     let surface = TestEgl::new();
     slot_ui::density::set_scale(1.0);
@@ -106,6 +112,7 @@ fn export_cartridge_shadow_comparison() {
         }).collect());
         let mut faces = Vec::new();
         let mut shadows = Vec::new();
+        let shadow_tex = gpu.create_texture(SW,SH,&contact_shadow());
         for cart in &shelf.carts {
             let face = slot_ui::cart_face_with_material(cart,None);
             let tex = upload(&mut gpu,&face);
@@ -114,14 +121,12 @@ fn export_cartridge_shadow_comparison() {
                 Body::Gb(shell) => slot_ui::gb_cart_shadow(shell),
                 Body::Home(mould) => slot_ui::home_cart_shadow(mould),
             };
-            let (mw,mh) = mask.texels();
-            let (rgba,sw,sh) = contact_shadow(&mask);
-            let shadow = gpu.create_texture(sw,sh,&rgba);
-            shadows.push((tex,shadow,mw as f32,mh as f32,sw as f32,sh as f32));
+            let (left,right,bottom) = base_bounds(&mask);
+            shadows.push((tex,left,right,bottom));
             faces.push(tex);
         }
         shelf.set_faces(faces);
-        shelf.select(1);
+        shelf.select(2);
         shelf.scroll=shelf.scroll_target();
         let back=asset(&root,&mut gpu,scene.bars[0]);
         let front=asset(&root,&mut gpu,scene.bars[1]);
@@ -134,10 +139,16 @@ fn export_cartridge_shadow_comparison() {
             for draw in &row {
                 if on {
                     if let Draw::Tex{x,y,w,h,tex,alpha}=*draw {
-                        if let Some(&(_,shadow,mw,mh,sw,sh))=shadows.iter().find(|p|p.0==tex) {
-                            let (sx,sy)=(w/mw,h/mh);
-                            list.push(Draw::Tex{x:x-PAD as f32*sx,y:y-PAD as f32*sy,
-                                w:sw*sx,h:sh*sy,tex:shadow,alpha});
+                        if let Some(&(_,left,right,bottom))=shadows.iter().find(|p|p.0==tex) {
+                            let base=w*(right-left);
+                            let inset=base*0.015;
+                            let shadow_w=base-2.0*inset;
+                            let shadow_h=(base*0.055).clamp(7.0,18.0);
+                            let shadow_x=x+w*left+inset;
+                            let shadow_y=y+h*bottom;
+                            assert!(shadow_x>=x && shadow_x+shadow_w<=x+w+0.001);
+                            list.push(Draw::Tex{x:shadow_x,y:shadow_y,
+                                w:shadow_w,h:shadow_h,tex:shadow_tex,alpha});
                         }
                     }
                 }
@@ -150,7 +161,7 @@ fn export_cartridge_shadow_comparison() {
             png(&dir.join(format!("{}-{}.png",scene.name,if on{"on"}else{"off"})),w,h,&pixels);
             captures.push(pixels);
         }
-        assert_ne!(captures[0],captures[1],"shadow must be visible");
+        if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[1],"shadow must be visible"); }
         let mut combined=Vec::with_capacity((w*h*8) as usize);
         for y in 0..h as usize {
             let start=y*w as usize*4;
