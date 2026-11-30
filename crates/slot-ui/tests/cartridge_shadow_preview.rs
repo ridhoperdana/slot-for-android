@@ -4,14 +4,49 @@
 use std::{collections::HashMap, path::{Path, PathBuf}, fs};
 use slot_gfx::{Compositor, Draw, TestEgl, TexId, OUT_H, out_w};
 use slot_store::{Cart, Outline, Platform, ShellChoice, ShellFinish};
-use slot_ui::{Body, CartFace, Face, Shelf, MosaicTheme, MosaicLook};
+use slot_ui::{Body, CartFace, Face, Shelf, MosaicTheme, MosaicLook, HomeMould, GbShell};
+
+fn preview_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    assert_eq!(rgba.len(), (w*h*4) as usize);
+    // read_frame's RGB is already composited against the wallpaper. Sprite
+    // blending leaves a non-opaque framebuffer alpha; exporting it applies
+    // transparency a second time in image viewers, producing white fringes
+    // and pale shadows on dark themes. A full-screen preview must be opaque.
+    // Discard that alpha, without changing RGB or the actual sprite textures.
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| p[..3].iter().copied()).collect();
+    let mut encoded = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut encoded, w, h);
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(&rgb).unwrap();
+    }
+    encoded
+}
 
 fn png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
-    assert_eq!(rgba.len(), (w*h*4) as usize);
-    let mut e = png::Encoder::new(std::io::BufWriter::new(fs::File::create(path).unwrap()), w, h);
-    e.set_color(png::ColorType::Rgba);
-    e.set_depth(png::BitDepth::Eight);
-    e.write_header().unwrap().write_image_data(rgba).unwrap();
+    fs::write(path, preview_png(w, h, rgba)).unwrap();
+}
+
+#[test]
+fn screenshot_export_preserves_composited_rgb_without_transparency() {
+    // Black shadow, dark edge, light shell: residual framebuffer alpha must
+    // not make any of these pixels depend on a viewer's white/black backing.
+    let encoded = preview_png(3, 1, &[0, 0, 0, 191, 16, 17, 19, 164, 220, 210, 200, 172]);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(encoded)).read_info().unwrap();
+    let mut decoded = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut decoded).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    assert_eq!(&decoded[..info.buffer_size()], &[0, 0, 0, 16, 17, 19, 220, 210, 200]);
+}
+
+fn assert_only_darkens(off: &[u8], on: &[u8], context: &str) {
+    assert_eq!(off.len(), on.len());
+    for (i, (a, b)) in off.chunks_exact(4).zip(on.chunks_exact(4)).enumerate() {
+        for c in 0..3 {
+            assert!(b[c] <= a[c], "{context}: shadow lightens pixel {i}, channel {c}: {} -> {}", a[c], b[c]);
+        }
+    }
 }
 
 fn upload(gpu: &mut Compositor, face: &CartFace) -> TexId {
@@ -77,12 +112,13 @@ const CAST_SIGMA: f32 = 5.4;
 struct CastStyle {
     opacity: f32,
     side_sigma: f32,
+    solid_knockout: bool,
 }
 
-const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA };
+const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA, solid_knockout: false };
 // V6: 15% less opacity overall, with a narrower horizontal falloff to quiet
 // the side halo. Preserve the silhouette, downward offset and vertical blur.
-const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2 };
+const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2, solid_knockout: true };
 
 #[derive(Clone, Copy)]
 struct CastShadow {
@@ -167,8 +203,15 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32, style: CastSty
             let shifted = sample(y0) * (1.0 - f) + sample(y0 + 1) * f;
             // Knock out the unshifted silhouette: clear Cart Studio plastics
             // and their labels must not be darkened by their own cast shadow.
+            // Some imported masks (Neo Geo) have 252-254 alpha throughout
+            // their solid interior. Treat near-opaque coverage as solid for
+            // the knockout, so it cannot leak a faint shadow through a shell.
+            // Keep the V5 reference's original calculation unchanged.
+            let cover = shape[y * w + x];
+            let outside = if style.solid_knockout && cover >= 250.0 / 255.0 { 0.0 }
+                else { 1.0 - cover };
             rgba[(y * w + x) * 4 + 3] =
-                (255.0 * style.opacity * shifted * (1.0 - shape[y * w + x])).round() as u8;
+                (255.0 * style.opacity * shifted * outside).round() as u8;
         }
     }
     // Leave a transparent perimeter so GL's clamped texture edge cannot streak.
@@ -319,6 +362,7 @@ fn export_cartridge_shadow_comparison() {
             captures.push(pixels);
         }
         if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[3],"shadow must be visible"); }
+        assert_only_darkens(&captures[0], &captures[3], scene.name);
         for (name, left) in [("comparison", 0), ("v5-v6", 2)] {
         let mut combined=Vec::with_capacity((w*h*8) as usize);
         for y in 0..h as usize {
@@ -331,4 +375,113 @@ fn export_cartridge_shadow_comparison() {
         }
         println!("{}: OFF / V4 / V5 / V6, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
     }
+    audit_all_moulds(&surface, &dir);
+}
+
+// Exercise every production shape, including regional/publisher variants.
+// Keep this in the GL test above: the canvas and EGL context are thread-local
+// or global and must not be driven by competing test threads.
+fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
+    let audit_dir = dir.join("audit");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let mut fixtures = vec![
+        ("gba", Platform::Gba, Outline::Auto, Body::Gba),
+        ("gb", Platform::Gb, Outline::Notched, Body::Gb(GbShell::Notched)),
+        ("gbc", Platform::Gbc, Outline::Rounded, Body::Gb(GbShell::Rounded)),
+    ];
+    fixtures.extend(HomeMould::ALL.map(|m| (m.name(), m.platform(), m.outline(), Body::Home(m))));
+    let mut report = String::from("V6.1 preview audit\n29 shapes, 15 systems, 4 themes, 2 shell finishes.\nEach comparison: shadow OFF left / V6 ON right.\nChecks: opaque RGB export; no pixel brightened by shadow; shell interiors unchanged.\n\n");
+    let mut cases = 0;
+    for (name, platform, outline, expected_body) in fixtures {
+        let mut gpu = Compositor::new(surface).unwrap();
+        let (w, h) = (out_w(), OUT_H);
+        let shelf_index = Platform::ALL.iter().position(|&p| p == platform).unwrap();
+        let mask = match expected_body {
+            Body::Gba => slot_ui::cart_shadow(),
+            Body::Gb(shell) => slot_ui::gb_cart_shadow(shell),
+            Body::Home(m) => slot_ui::home_cart_shadow(m),
+        };
+        let mask_tex = upload(&mut gpu, &mask);
+        let mut cast = None;
+        for (finish_name, finish) in [("solid", ShellFinish::Solid), ("clear", ShellFinish::Clear)] {
+            let colour = if finish == ShellFinish::Clear { [91, 162, 191] }
+                else { slot_ui::home_shell(platform, "", "", "").map(|s| s.colour).unwrap_or([165, 168, 173]) };
+            let mut shelf = Shelf::new((0..3).map(|i| Cart {
+                platform, stem: format!("{name}-{i}"), title: name.to_string(), code: String::new(),
+                rom: format!("{}{name}/{i}", slot_ui::TEST_CART_SCHEME).into(),
+                label: None, shell: Some(ShellChoice { outline, colour, finish }), battery: false,
+            }).collect());
+            shelf.select(1);
+            shelf.scroll = shelf.scroll_target();
+            assert_eq!(slot_ui::body_of(&shelf.carts[1]), expected_body, "audit must use requested mould");
+            let face = slot_ui::cart_face_with_material(&shelf.carts[1], None);
+            let tex = upload(&mut gpu, &face);
+            let shadow = *cast.get_or_insert_with(|| cast_shadow(
+                &mut gpu, &mask, shelf.selected_rect().unwrap().2 / mask.texels().0 as f32, V6));
+            shelf.set_faces(vec![tex; 3]);
+            let mut row = Vec::new();
+            shelf.draw_row(None, 0.0, 0.0, 1.0, &mut row);
+
+            // Render the actual silhouette with the same fractional geometry.
+            // Check its full interior (including transparent plastics), leaving
+            // a two-pixel antialiased contour out of the equality assertion.
+            let mut coverage = vec![Draw::Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32, colour: [1.0; 4] }];
+            for draw in &row {
+                if let Draw::Tex { x, y, w, h, tex: t, alpha } = *draw {
+                    if t == tex { coverage.push(Draw::Tex { x, y, w, h, tex: mask_tex, alpha }); }
+                }
+            }
+            gpu.begin_frame();
+            gpu.draw_list(&coverage);
+            let coverage = gpu.read_frame();
+            let mut interior = Vec::new();
+            for y in 2..h as usize - 2 {
+                for x in 2..w as usize - 2 {
+                    if (y-2..=y+2).all(|cy| (x-2..=x+2).all(|cx| coverage[(cy*w as usize+cx)*4] <= 5)) {
+                        interior.push((y*w as usize+x)*4);
+                    }
+                }
+            }
+            assert!(!interior.is_empty(), "{name}: no shell interior checked");
+            for (theme_name, theme) in [("original", MosaicTheme::Original), ("light", MosaicTheme::Light),
+                ("dark", MosaicTheme::Dark), ("oled", MosaicTheme::Oled)] {
+                let wallpaper = slot_ui::mosaic::mosaic(shelf_index, theme, MosaicLook { halo: 0, blur: 30 }, w, h).unwrap();
+                let wall = gpu.create_texture(w, h, &wallpaper);
+                let context = format!("{name}-{finish_name}-{theme_name}");
+                let mut frames = Vec::new();
+                for enabled in [false, true] {
+                    let mut list = Vec::new();
+                    slot_ui::draw_ground_tinted(Some(wall), 0.0, &mut list);
+                    for draw in &row {
+                        if enabled {
+                            if let Draw::Tex { x, y, w, h, tex: t, alpha } = *draw {
+                                if t == tex { list.push(shadow.draw(x, y, w, h, alpha)); }
+                            }
+                        }
+                        list.push(*draw);
+                    }
+                    gpu.begin_frame();
+                    gpu.draw_list(&list);
+                    frames.push(gpu.read_frame());
+                }
+                assert_only_darkens(&frames[0], &frames[1], &context);
+                for &i in &interior {
+                    assert_eq!(&frames[0][i..i+3], &frames[1][i..i+3], "{context}: shadow changes shell interior at {}", i/4);
+                }
+                let mut pair = Vec::with_capacity((w*h*8) as usize);
+                for y in 0..h as usize {
+                    let start = y*w as usize*4;
+                    let end = start+w as usize*4;
+                    pair.extend_from_slice(&frames[0][start..end]);
+                    pair.extend_from_slice(&frames[1][start..end]);
+                }
+                png(&audit_dir.join(format!("{context}.png")), w*2, h, &pair);
+                report.push_str(&format!("PASS {context}: no brightening, {} interior pixels unchanged\n", interior.len()));
+                cases += 1;
+            }
+        }
+        println!("audit {name}: solid + clear, Original / Light / Dark / OLED passed");
+    }
+    assert_eq!(cases, 29*2*4);
+    fs::write(dir.join("audit.txt"), report).unwrap();
 }
