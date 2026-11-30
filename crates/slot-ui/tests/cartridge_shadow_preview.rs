@@ -1,9 +1,9 @@
 //! Experimental OFF/ON proof of concept, using the production UI and GL renderer.
 //! No changes to the application, its settings or its existing shadow masks.
 #![cfg(target_os = "linux")]
-use std::{path::{Path, PathBuf}, fs};
+use std::{collections::HashMap, path::{Path, PathBuf}, fs};
 use slot_gfx::{Compositor, Draw, TestEgl, TexId, OUT_H, out_w};
-use slot_store::{Cart, Platform};
+use slot_store::{Cart, Outline, Platform, ShellChoice, ShellFinish};
 use slot_ui::{Body, CartFace, Face, Shelf, MosaicTheme, MosaicLook};
 
 fn png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
@@ -66,6 +66,107 @@ fn base_bounds(mask:&CartFace,rounded:bool)->(f32,f32,f32) {
     (left as f32/mw as f32,right as f32/mw as f32,bottom as f32/mh as f32)
 }
 
+// V5: the paired screenshots in #142 suggest ~63% opacity, a 15 px downward
+// offset and an 8 px Gaussian sigma on the 720 px panel. Convert that to the
+// 480-high logical canvas. These are visual estimates, not the mockup's source
+// settings. Keep V4 above unchanged so each scene can show a direct comparison.
+const CAST_OPACITY: f32 = 0.63;
+const CAST_OFFSET: f32 = 10.3;
+const CAST_SIGMA: f32 = 5.4;
+
+#[derive(Clone, Copy)]
+struct CastShadow {
+    tex: TexId,
+    pad_x: f32,
+    pad_y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl CastShadow {
+    fn draw(self, x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Draw {
+        Draw::Tex {
+            x: x - w * self.pad_x,
+            y: y - h * self.pad_y,
+            w: w * self.width,
+            h: h * self.height,
+            tex: self.tex,
+            alpha,
+        }
+    }
+}
+
+// This work happens once per mould, before drawing any frame. The GPU only
+// draws one extra cached texture per visible cartridge, including neighbours.
+fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32) -> CastShadow {
+    let (mw, mh) = mask.texels();
+    let sigma = CAST_SIGMA / scale;
+    let offset = CAST_OFFSET / scale;
+    let radius = (3.0 * sigma).ceil() as i32;
+    let pad = radius as usize + offset.ceil() as usize + 1;
+    let (w, h) = (mw as usize + 2 * pad, mh as usize + 2 * pad);
+    let mut shape = vec![0.0f32; w * h];
+    for y in 0..mh as usize {
+        for x in 0..mw as usize {
+            shape[(y + pad) * w + x + pad] =
+                mask.rgba[(y * mw as usize + x) * 4 + 3] as f32 / 255.0;
+        }
+    }
+    let mut kernel: Vec<f32> = (-radius..=radius)
+        .map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+    let sum: f32 = kernel.iter().sum();
+    for weight in &mut kernel { *weight /= sum; }
+    let mut across = vec![0.0f32; w * h];
+    let mut blurred = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            for (tap, &weight) in kernel.iter().enumerate() {
+                let sx = x as i32 + tap as i32 - radius;
+                if (0..w as i32).contains(&sx) {
+                    across[y * w + x] += shape[y * w + sx as usize] * weight;
+                }
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            for (tap, &weight) in kernel.iter().enumerate() {
+                let sy = y as i32 + tap as i32 - radius;
+                if (0..h as i32).contains(&sy) {
+                    blurred[y * w + x] += across[sy as usize * w + x] * weight;
+                }
+            }
+        }
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let sy = y as f32 - offset;
+        let y0 = sy.floor() as i32;
+        let f = sy - y0 as f32;
+        for x in 0..w {
+            let sample = |row: i32| {
+                if (0..h as i32).contains(&row) { blurred[row as usize * w + x] }
+                else { 0.0 }
+            };
+            let shifted = sample(y0) * (1.0 - f) + sample(y0 + 1) * f;
+            // Knock out the unshifted silhouette: clear Cart Studio plastics
+            // and their labels must not be darkened by their own cast shadow.
+            rgba[(y * w + x) * 4 + 3] =
+                (255.0 * CAST_OPACITY * shifted * (1.0 - shape[y * w + x])).round() as u8;
+        }
+    }
+    // Leave a transparent perimeter so GL's clamped texture edge cannot streak.
+    assert!((0..w).all(|x| rgba[x * 4 + 3] == 0 && rgba[((h - 1) * w + x) * 4 + 3] == 0));
+    assert!((0..h).all(|y| rgba[(y * w) * 4 + 3] == 0 && rgba[(y * w + w - 1) * 4 + 3] == 0));
+    CastShadow {
+        tex: gpu.create_texture(w as u32, h as u32, &rgba),
+        pad_x: pad as f32 / mw as f32,
+        pad_y: pad as f32 / mh as f32,
+        width: w as f32 / mw as f32,
+        height: h as f32 / mh as f32,
+    }
+}
+
 fn asset(root: &Path, gpu: &mut Compositor, path: &str) -> TexId {
     let bytes = fs::read(root.join(path)).unwrap();
     let (rgba,w,h) = slot_ui::decode_png(&bytes).unwrap();
@@ -98,6 +199,12 @@ fn export_cartridge_shadow_comparison() {
         Scene {name:"gbc-light",platform:Platform::Gbc,shelf:2,theme:MosaicTheme::Light,
             names:["Wario Land 3 (USA)","Pokemon Gold (USA)","Pokemon Crystal (USA)","Pokemon Silver (USA)","Shantae (USA)"],
             bars:["assets/slot_back_gbc_light.png","assets/slot_front_gbc_light.png"]},
+        // Keep the old GBC fixture unchanged for V4 parity. Its absent ROM
+        // header chooses a notched GB shell; explicitly exercise a clear,
+        // rounded GBC shell in this additional scene.
+        Scene {name:"gbc-clear-light",platform:Platform::Gbc,shelf:2,theme:MosaicTheme::Light,
+            names:["Wario Land 3 (USA)","Pokemon Gold (USA)","Pokemon Crystal (USA)","Pokemon Silver (USA)","Shantae (USA)"],
+            bars:["assets/slot_back_gbc_light.png","assets/slot_front_gbc_light.png"]},
         Scene {name:"neogeo-dark",platform:Platform::NeoGeo,shelf:13,theme:MosaicTheme::Dark,
             names:["Samurai Shodown","Metal Slug","Metal Slug 2","Metal Slug X","King of Fighters 98"],
             bars:["assets/home/slot_back_neogeo_dark.png","assets/home/slot_front_neogeo_dark.png"]},
@@ -120,41 +227,55 @@ fn export_cartridge_shadow_comparison() {
         let wall = gpu.create_texture(w,h,&wallpaper);
         let mut shelf = Shelf::new(scene.names.iter().map(|name| {
             let label = if *name=="Splore" {Some(root.join("assets/pico8/splore-label.png"))} else {None};
+            let shell = if scene.name == "gbc-clear-light" {
+                Some(ShellChoice { outline: Outline::Rounded, colour: [91, 162, 191], finish: ShellFinish::Clear })
+            } else { slot_ui::home_shell(scene.platform,name,"","") };
             Cart {platform:scene.platform,stem:name.to_string(),title:name.to_string(),
                 code:String::new(),rom:PathBuf::from(format!("{name}.rom")),label,
-                shell:slot_ui::home_shell(scene.platform,name,"",""),battery:false}
+                shell,battery:false}
         }).collect());
+        shelf.select(2);
+        shelf.scroll=shelf.scroll_target();
+        let rack_scale = shelf.selected_rect().unwrap().2
+            / slot_ui::shelf_box_for(&shelf.carts[shelf.index]).0;
         let mut faces = Vec::new();
         let mut shadows = Vec::new();
+        let mut cast_cache = HashMap::new();
         let rounded=matches!(scene.platform,Platform::Gb|Platform::Gbc|Platform::Pico8);
         let shadow_tex = gpu.create_texture(SW,SH,&contact_shadow(rounded));
         for cart in &shelf.carts {
             let face = slot_ui::cart_face_with_material(cart,None);
             let tex = upload(&mut gpu,&face);
-            let mask = match slot_ui::body_of(cart) {
+            let body = slot_ui::body_of(cart);
+            let mask = match body {
                 Body::Gba => slot_ui::cart_shadow(),
                 Body::Gb(shell) => slot_ui::gb_cart_shadow(shell),
                 Body::Home(mould) => slot_ui::home_cart_shadow(mould),
             };
             let (left,right,bottom) = base_bounds(&mask,rounded);
-            shadows.push((tex,left,right,bottom));
+            let cast = *cast_cache.entry(body).or_insert_with(|| {
+                let scale = rack_scale * slot_ui::shelf_box_for(cart).0 / mask.texels().0 as f32;
+                cast_shadow(&mut gpu, &mask, scale)
+            });
+            shadows.push((tex,left,right,bottom,cast));
             faces.push(tex);
         }
         shelf.set_faces(faces);
-        shelf.select(2);
-        shelf.scroll=shelf.scroll_target();
         let back=asset(&root,&mut gpu,scene.bars[0]);
         let front=asset(&root,&mut gpu,scene.bars[1]);
         let mut row=Vec::new();
         shelf.draw_row(None,0.0,0.0,1.0,&mut row);
         let mut captures=Vec::new();
-        for on in [false,true] {
+        for version in ["off", "v4", "on"] {
             let mut list=Vec::new();
             slot_ui::draw_ground_tinted(Some(wall),0.0,&mut list);
             for draw in &row {
-                if on {
+                if version != "off" {
                     if let Draw::Tex{x,y,w,h,tex,alpha}=*draw {
-                        if let Some(&(_,left,right,bottom))=shadows.iter().find(|p|p.0==tex) {
+                        if let Some(&(_,left,right,bottom,cast))=shadows.iter().find(|p|p.0==tex) {
+                            if version == "on" {
+                                list.push(cast.draw(x,y,w,h,alpha));
+                            } else {
                             let base=w*(right-left);
                             let inset=base*if rounded {0.012} else {0.0025};
                             let shadow_w=base-2.0*inset;
@@ -165,6 +286,7 @@ fn export_cartridge_shadow_comparison() {
                             assert!(shadow_x>=x && shadow_x+shadow_w<=x+w+0.001);
                             list.push(Draw::Tex{x:shadow_x,y:shadow_y,
                                 w:shadow_w,h:shadow_h,tex:shadow_tex,alpha});
+                            }
                         }
                     }
                 }
@@ -174,18 +296,20 @@ fn export_cartridge_shadow_comparison() {
             gpu.begin_frame();
             gpu.draw_list(&list);
             let pixels=gpu.read_frame();
-            png(&dir.join(format!("{}-{}.png",scene.name,if on{"on"}else{"off"})),w,h,&pixels);
+            png(&dir.join(format!("{}-{}.png",scene.name,version)),w,h,&pixels);
             captures.push(pixels);
         }
-        if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[1],"shadow must be visible"); }
+        if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[2],"shadow must be visible"); }
+        for (name, left) in [("comparison", 0), ("v4-v5", 1)] {
         let mut combined=Vec::with_capacity((w*h*8) as usize);
         for y in 0..h as usize {
             let start=y*w as usize*4;
             let end=start+w as usize*4;
-            combined.extend_from_slice(&captures[0][start..end]);
-            combined.extend_from_slice(&captures[1][start..end]);
+            combined.extend_from_slice(&captures[left][start..end]);
+            combined.extend_from_slice(&captures[2][start..end]);
         }
-        png(&dir.join(format!("{}-comparison.png",scene.name)),w*2,h,&combined);
-        println!("{}: left OFF, right ON, production compositor",scene.name);
+        png(&dir.join(format!("{}-{name}.png",scene.name)),w*2,h,&combined);
+        }
+        println!("{}: OFF / V4 / V5, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
     }
 }
