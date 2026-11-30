@@ -69,10 +69,20 @@ fn base_bounds(mask:&CartFace,rounded:bool)->(f32,f32,f32) {
 // V5: the paired screenshots in #142 suggest ~63% opacity, a 15 px downward
 // offset and an 8 px Gaussian sigma on the 720 px panel. Convert that to the
 // 480-high logical canvas. These are visual estimates, not the mockup's source
-// settings. Keep V4 above unchanged so each scene can show a direct comparison.
-const CAST_OPACITY: f32 = 0.63;
+// settings. Keep V4 and V5 unchanged as visual references.
 const CAST_OFFSET: f32 = 10.3;
 const CAST_SIGMA: f32 = 5.4;
+
+#[derive(Clone, Copy)]
+struct CastStyle {
+    opacity: f32,
+    side_sigma: f32,
+}
+
+const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA };
+// V6: 15% less opacity overall, with a narrower horizontal falloff to quiet
+// the side halo. Preserve the silhouette, downward offset and vertical blur.
+const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2 };
 
 #[derive(Clone, Copy)]
 struct CastShadow {
@@ -98,9 +108,10 @@ impl CastShadow {
 
 // This work happens once per mould, before drawing any frame. The GPU only
 // draws one extra cached texture per visible cartridge, including neighbours.
-fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32) -> CastShadow {
+fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32, style: CastStyle) -> CastShadow {
     let (mw, mh) = mask.texels();
     let sigma = CAST_SIGMA / scale;
+    let side_sigma = style.side_sigma / scale;
     let offset = CAST_OFFSET / scale;
     let radius = (3.0 * sigma).ceil() as i32;
     let pad = radius as usize + offset.ceil() as usize + 1;
@@ -112,15 +123,20 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32) -> CastShadow 
                 mask.rgba[(y * mw as usize + x) * 4 + 3] as f32 / 255.0;
         }
     }
-    let mut kernel: Vec<f32> = (-radius..=radius)
-        .map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
-    let sum: f32 = kernel.iter().sum();
-    for weight in &mut kernel { *weight /= sum; }
+    let kernel = |sigma: f32| {
+        let mut taps: Vec<f32> = (-radius..=radius)
+            .map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+        let sum: f32 = taps.iter().sum();
+        for weight in &mut taps { *weight /= sum; }
+        taps
+    };
+    let horizontal = kernel(side_sigma);
+    let vertical = kernel(sigma);
     let mut across = vec![0.0f32; w * h];
     let mut blurred = vec![0.0f32; w * h];
     for y in 0..h {
         for x in 0..w {
-            for (tap, &weight) in kernel.iter().enumerate() {
+            for (tap, &weight) in horizontal.iter().enumerate() {
                 let sx = x as i32 + tap as i32 - radius;
                 if (0..w as i32).contains(&sx) {
                     across[y * w + x] += shape[y * w + sx as usize] * weight;
@@ -130,7 +146,7 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32) -> CastShadow 
     }
     for y in 0..h {
         for x in 0..w {
-            for (tap, &weight) in kernel.iter().enumerate() {
+            for (tap, &weight) in vertical.iter().enumerate() {
                 let sy = y as i32 + tap as i32 - radius;
                 if (0..h as i32).contains(&sy) {
                     blurred[y * w + x] += across[sy as usize * w + x] * weight;
@@ -152,7 +168,7 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32) -> CastShadow 
             // Knock out the unshifted silhouette: clear Cart Studio plastics
             // and their labels must not be darkened by their own cast shadow.
             rgba[(y * w + x) * 4 + 3] =
-                (255.0 * CAST_OPACITY * shifted * (1.0 - shape[y * w + x])).round() as u8;
+                (255.0 * style.opacity * shifted * (1.0 - shape[y * w + x])).round() as u8;
         }
     }
     // Leave a transparent perimeter so GL's clamped texture edge cannot streak.
@@ -255,7 +271,9 @@ fn export_cartridge_shadow_comparison() {
             let (left,right,bottom) = base_bounds(&mask,rounded);
             let cast = *cast_cache.entry(body).or_insert_with(|| {
                 let scale = rack_scale * slot_ui::shelf_box_for(cart).0 / mask.texels().0 as f32;
-                cast_shadow(&mut gpu, &mask, scale)
+                // Both are cached only to compare the two preview versions.
+                [cast_shadow(&mut gpu, &mask, scale, V5),
+                 cast_shadow(&mut gpu, &mask, scale, V6)]
             });
             shadows.push((tex,left,right,bottom,cast));
             faces.push(tex);
@@ -266,15 +284,16 @@ fn export_cartridge_shadow_comparison() {
         let mut row=Vec::new();
         shelf.draw_row(None,0.0,0.0,1.0,&mut row);
         let mut captures=Vec::new();
-        for version in ["off", "v4", "on"] {
+        for version in ["off", "v4", "v5", "on"] {
             let mut list=Vec::new();
             slot_ui::draw_ground_tinted(Some(wall),0.0,&mut list);
             for draw in &row {
                 if version != "off" {
                     if let Draw::Tex{x,y,w,h,tex,alpha}=*draw {
                         if let Some(&(_,left,right,bottom,cast))=shadows.iter().find(|p|p.0==tex) {
-                            if version == "on" {
-                                list.push(cast.draw(x,y,w,h,alpha));
+                            if version == "on" || version == "v5" {
+                                let current = if version == "on" { cast[1] } else { cast[0] };
+                                list.push(current.draw(x,y,w,h,alpha));
                             } else {
                             let base=w*(right-left);
                             let inset=base*if rounded {0.012} else {0.0025};
@@ -299,17 +318,17 @@ fn export_cartridge_shadow_comparison() {
             png(&dir.join(format!("{}-{}.png",scene.name,version)),w,h,&pixels);
             captures.push(pixels);
         }
-        if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[2],"shadow must be visible"); }
-        for (name, left) in [("comparison", 0), ("v4-v5", 1)] {
+        if scene.theme!=MosaicTheme::Oled { assert_ne!(captures[0],captures[3],"shadow must be visible"); }
+        for (name, left) in [("comparison", 0), ("v5-v6", 2)] {
         let mut combined=Vec::with_capacity((w*h*8) as usize);
         for y in 0..h as usize {
             let start=y*w as usize*4;
             let end=start+w as usize*4;
             combined.extend_from_slice(&captures[left][start..end]);
-            combined.extend_from_slice(&captures[2][start..end]);
+            combined.extend_from_slice(&captures[3][start..end]);
         }
         png(&dir.join(format!("{}-{name}.png",scene.name)),w*2,h,&combined);
         }
-        println!("{}: OFF / V4 / V5, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
+        println!("{}: OFF / V4 / V5 / V6, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
     }
 }
