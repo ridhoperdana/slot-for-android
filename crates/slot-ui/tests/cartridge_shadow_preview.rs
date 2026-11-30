@@ -141,12 +141,19 @@ struct CastStyle {
     opacity: f32,
     side_sigma: f32,
     solid_knockout: bool,
+    bottom_only: bool,
 }
 
-const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA, solid_knockout: false };
+const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA, solid_knockout: false, bottom_only: false };
 // V6: 15% less opacity overall, with a narrower horizontal falloff to quiet
 // the side halo. Preserve the silhouette, downward offset and vertical blur.
-const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2, solid_knockout: true };
+const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2, solid_knockout: true, bottom_only: false };
+
+fn preview_style(body: Body) -> CastStyle {
+    // V6.3: GB and GBC keep only the shadow underneath the cartridge.
+    // Other moulds retain the approved V6.2 rendering.
+    CastStyle { bottom_only: matches!(body, Body::Gb(_)), ..V6 }
+}
 
 #[derive(Clone, Copy)]
 struct CastShadow {
@@ -245,6 +252,21 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32, style: CastSty
     // Leave a transparent perimeter so GL's clamped texture edge cannot streak.
     assert!((0..w).all(|x| rgba[x * 4 + 3] == 0 && rgba[((h - 1) * w + x) * 4 + 3] == 0));
     assert!((0..h).all(|y| rgba[(y * w) * 4 + 3] == 0 && rgba[(y * w + w - 1) * 4 + 3] == 0));
+    if style.bottom_only {
+        // Keep the existing lower falloff, but draw it in a separate quad
+        // beginning exactly at the cartridge's base. Merely zeroing the
+        // upper alpha in a full-size texture lets bilinear filtering bleed
+        // a little shadow back up the sides. This geometry cannot do that.
+        let first_row = pad + mh as usize;
+        let below_h = h - first_row;
+        return CastShadow {
+            tex: gpu.create_texture(w as u32, below_h as u32, &rgba[first_row * w * 4..]),
+            pad_x: pad as f32 / mw as f32,
+            pad_y: -1.0,
+            width: w as f32 / mw as f32,
+            height: below_h as f32 / mh as f32,
+        };
+    }
     CastShadow {
         tex: gpu.create_texture(w as u32, h as u32, &rgba),
         pad_x: pad as f32 / mw as f32,
@@ -305,7 +327,7 @@ fn export_cartridge_shadow_comparison() {
     let surface = TestEgl::new();
     slot_ui::density::set_scale(1.0);
     slot_gfx::set_canvas_for_panel((720,720));
-    audit_gb_edges(&surface);
+    audit_gb_bottom_only(&surface);
     for scene in scenes {
         // Square logical canvas like the RG Rotate in the issue.
         slot_gfx::set_canvas_for_panel((720,720));
@@ -346,7 +368,7 @@ fn export_cartridge_shadow_comparison() {
                 let scale = rack_scale * slot_ui::shelf_box_for(cart).0 / mask.texels().0 as f32;
                 // Both are cached only to compare the two preview versions.
                 [cast_shadow(&mut gpu, &mask, scale, V5),
-                 cast_shadow(&mut gpu, &preview_cast_mask(body), scale, V6)]
+                 cast_shadow(&mut gpu, &preview_cast_mask(body), scale, preview_style(body))]
             });
             shadows.push((tex,left,right,bottom,cast));
             faces.push(tex);
@@ -403,7 +425,7 @@ fn export_cartridge_shadow_comparison() {
         }
         png(&dir.join(format!("{}-{name}.png",scene.name)),w*2,h,&combined);
         }
-        println!("{}: OFF / V4 / V5 / V6, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
+        println!("{}: OFF / V4 / V5 / V6.3, production compositor, {} cached mould(s)",scene.name,cast_cache.len());
     }
     audit_all_moulds(&surface, &dir);
 }
@@ -420,7 +442,7 @@ fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
         ("gbc", Platform::Gbc, Outline::Rounded, Body::Gb(GbShell::Rounded)),
     ];
     fixtures.extend(HomeMould::ALL.map(|m| (m.name(), m.platform(), m.outline(), Body::Home(m))));
-    let mut report = String::from("V6.2 preview audit\n29 shapes, 15 systems, 4 themes, 2 shell finishes.\nEach comparison: shadow OFF left / V6.2 ON right.\nChecks: opaque RGB export; no pixel brightened by shadow; shell interiors unchanged.\nGB edge continuity also checked at selected/neighbour sizes, integer/fractional positions and 1x/1.333x texture densities.\n\n");
+    let mut report = String::from("V6.3 preview audit\n29 shapes, 15 systems, 4 themes, 2 shell finishes.\nEach comparison: shadow OFF left / V6.3 ON right.\nChecks: opaque RGB export; no pixel brightened by shadow; shell interiors unchanged.\nGB/GBC bottom-only shadow also checked against OFF: every pixel above the base unchanged, a visible shadow below it, opaque/clear finishes, selected/neighbour sizes, integer/fractional positions, 1x/1.333x densities.\n\n");
     let mut cases = 0;
     for (name, platform, outline, expected_body) in fixtures {
         let mut gpu = Compositor::new(surface).unwrap();
@@ -443,7 +465,7 @@ fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
             let face = slot_ui::cart_face_with_material(&shelf.carts[1], None);
             let tex = upload(&mut gpu, &face);
             let shadow = *cast.get_or_insert_with(|| cast_shadow(
-                &mut gpu, &mask, shelf.selected_rect().unwrap().2 / mask.texels().0 as f32, V6));
+                &mut gpu, &mask, shelf.selected_rect().unwrap().2 / mask.texels().0 as f32, preview_style(expected_body)));
             shelf.set_faces(vec![tex; 3]);
             let mut row = Vec::new();
             shelf.draw_row(None, 0.0, 0.0, 1.0, &mut row);
@@ -512,43 +534,57 @@ fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
     fs::write(dir.join("audit.txt"), report).unwrap();
 }
 
-// A black-only shadow can still leave a light seam if its knockout is wider
-// than the actual shell. Check the immediate outside edge against the rendered
-// opaque cartridge itself, on a uniform white ground where a gap is unambiguous.
-fn audit_gb_edges(surface: &TestEgl) {
+// V6.3 deliberately removes the entire side halo. Compare every pixel above
+// the base with OFF, including antialiased edges and clear materials. Checking
+// only for brightened pixels or for a narrow seam misses this requirement.
+fn audit_gb_bottom_only(surface: &TestEgl) {
     for density in [1.0, 4.0 / 3.0] {
         slot_ui::density::with_scale(density, || {
             let mut gpu = Compositor::new(surface).unwrap();
             let (cw, ch) = (out_w(), OUT_H);
             let ground = Draw::Rect { x: 0.0, y: 0.0, w: cw as f32, h: ch as f32, colour: [1.0; 4] };
-            let mut actual = slot_ui::cart_face_with(&opaque_gb_fixture(), None);
-            for p in actual.rgba.chunks_exact_mut(4) { p[..3].fill(0); }
-            let actual_tex = upload(&mut gpu, &actual);
-            let mask = preview_cast_mask(Body::Gb(GbShell::Notched));
+            for shell in [GbShell::Notched, GbShell::Rounded] {
+            let body = Body::Gb(shell);
+            let mask = preview_cast_mask(body);
+            let mut faces = Vec::new();
+            for finish in [ShellFinish::Solid, ShellFinish::Clear] {
+                let mut cart = opaque_gb_fixture();
+                cart.platform = if shell == GbShell::Notched { Platform::Gb } else { Platform::Gbc };
+                cart.shell = Some(ShellChoice {
+                    outline: if shell == GbShell::Notched { Outline::Notched } else { Outline::Rounded },
+                    colour: [91, 162, 191], finish,
+                });
+                faces.push((finish, upload(&mut gpu, &slot_ui::cart_face_with_material(&cart, None))));
+            }
             for scale in [0.846, 0.846 * 0.78] {
-                let (w, h) = (actual.w as f32 * scale, actual.h as f32 * scale);
-                let shadow = cast_shadow(&mut gpu, &mask, w / mask.texels().0 as f32, V6);
+                let (w, h) = (mask.w as f32 * scale, mask.h as f32 * scale);
+                let shadow = cast_shadow(&mut gpu, &mask, w / mask.texels().0 as f32, preview_style(body));
                 for fraction in [0.0, 0.375] {
                     let (x, y) = (100.0 + fraction, 60.0 + fraction);
+                    for &(finish, tex) in &faces {
+                    let face = Draw::Tex { x, y, w, h, tex, alpha: 1.0 };
                     gpu.begin_frame();
-                    gpu.draw_list(&[ground, Draw::Tex { x, y, w, h, tex: actual_tex, alpha: 1.0 }]);
-                    let coverage = gpu.read_frame();
+                    gpu.draw_list(&[ground, face]);
+                    let off = gpu.read_frame();
                     gpu.begin_frame();
-                    gpu.draw_list(&[ground, shadow.draw(x, y, w, h, 1.0)]);
-                    let cast = gpu.read_frame();
-                    for py in (y + h * 0.4).ceil() as usize..(y + h * 0.85).floor() as usize {
-                        let covered = |px: usize| coverage[(py * cw as usize + px) * 4] < 128;
-                        let left = (0..cw as usize).find(|&px| covered(px)).unwrap();
-                        let right = (0..cw as usize).rfind(|&px| covered(px)).unwrap();
-                        for px in [left - 2, left - 1, right + 1, right + 2] {
-                            let value = cast[(py * cw as usize + px) * 4];
-                            assert!(value <= 245,
-                                "GB light seam at {px},{py}: shadow-only brightness {value}; density {density}, scale {scale}, fraction {fraction}");
+                    gpu.draw_list(&[ground, shadow.draw(x, y, w, h, 1.0), face]);
+                    let on = gpu.read_frame();
+                    let context = format!("{shell:?} {finish:?}, density {density}, scale {scale}, fraction {fraction}");
+                    assert_only_darkens(&off, &on, &context);
+                    let mut below_changes = 0;
+                    for (i, (a, b)) in off.chunks_exact(4).zip(on.chunks_exact(4)).enumerate() {
+                        if (i / cw as usize) as f32 + 0.5 < y + h {
+                            assert_eq!(&a[..3], &b[..3], "{context}: changed pixel above the base at {},{}", i % cw as usize, i / cw as usize);
+                        } else if a[..3] != b[..3] {
+                            below_changes += 1;
                         }
+                    }
+                    assert!(below_changes > 0, "{context}: bottom shadow missing");
                     }
                 }
             }
+            }
         });
     }
-    println!("GB edge continuity: both sides, selected/neighbour sizes, fractional positions, 1x and 1.333x densities passed");
+    println!("GB/GBC bottom-only: all pixels above base equal OFF, visible shadow below, solid/clear, selected/neighbour sizes, fractional positions, 1x and 1.333x densities passed");
 }
