@@ -12210,7 +12210,8 @@ impl StartJob {
             _ => String::new(),
         };
         let (png, what): (&[u8], &str) = match *self {
-            StartJob::Band(png) => (png, "band"),
+            StartJob::ConsoleBand(png,16) => (png, "band-pce-clearance-r1"),
+            StartJob::Band(png) | StartJob::ConsoleBand(png,_) => (png, "band"),
             StartJob::Bezel(gbc) => (slot_ui::bitmaps::bezel_master(gbc), "bezel"),
             StartJob::Shadow(_) | StartJob::HomeShadow(_) => (&[], shadow.as_str()),
         };
