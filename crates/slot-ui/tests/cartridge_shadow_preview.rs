@@ -134,6 +134,11 @@ fn base_bounds(mask:&CartFace,rounded:bool)->(f32,f32,f32) {
 // settings. Keep V4 and V5 unchanged as visual references.
 const CAST_OFFSET: f32 = 10.3;
 const CAST_SIGMA: f32 = 5.4;
+// GB/GBC: keep the side background unchanged until the lower corner region.
+// Fade into the existing shadow over 24 logical pixels, instead of clipping
+// its quad at the base (V6.3) or darkening the entire side edge (V6.4).
+const SIDE_FADE_ABOVE: f32 = 20.0;
+const SIDE_FADE_BELOW: f32 = 4.0;
 
 #[derive(Clone, Copy)]
 enum EdgeMode { Legacy, Opaque, Clear }
@@ -152,8 +157,8 @@ const V5: CastStyle = CastStyle { opacity: 0.63, side_sigma: CAST_SIGMA, solid_k
 const V6: CastStyle = CastStyle { opacity: 0.63 * 0.85, side_sigma: 4.2, solid_knockout: true, edge: EdgeMode::Legacy };
 
 fn preview_style(body: Body, clear: bool) -> CastStyle {
-    // V6.4 restores the continuous V6.2 falloff. Only GB/GBC receive the
-    // corrected contour blending; other moulds retain their approved render.
+    // V6.5 keeps V6.4 contour blending and smoothly suppresses the upper side
+    // halo on GB/GBC. Other moulds retain their approved render.
     let edge = if !matches!(body, Body::Gb(_)) { EdgeMode::Legacy }
         else if clear { EdgeMode::Clear } else { EdgeMode::Opaque };
     CastStyle { edge, ..V6 }
@@ -233,10 +238,20 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32, style: CastSty
         }
     }
     let mut rgba = vec![0u8; w * h * 4];
+    let bottom = (0..mh as usize).rfind(|&y| {
+        (0..mw as usize).any(|x| mask.rgba[(y * mw as usize + x) * 4 + 3] > 127)
+    }).expect("shadow mask must have a body") + 1;
     for y in 0..h {
         let sy = y as f32 - offset;
         let y0 = sy.floor() as i32;
         let f = sy - y0 as f32;
+        // A continuous zero-slope fade retains the soft lower shadow without
+        // the side contrast that made the bitmap's light rim stand out. The
+        // padded quad stays intact, including its rounded lower-corner falloff.
+        let side_fade = if matches!(style.edge, EdgeMode::Legacy) { 1.0 } else {
+            let from_base = (y as f32 + 0.5 - (pad + bottom) as f32) * scale;
+            smooth((from_base + SIDE_FADE_ABOVE) / (SIDE_FADE_ABOVE + SIDE_FADE_BELOW))
+        };
         for x in 0..w {
             let sample = |row: i32| {
                 if (0..h as i32).contains(&row) { blurred[row as usize * w + x] }
@@ -279,7 +294,7 @@ fn cast_shadow(gpu: &mut Compositor, mask: &CartFace, scale: f32, style: CastSty
                 }
             };
             rgba[(y * w + x) * 4 + 3] =
-                (255.0 * style.opacity * shifted * outside).round() as u8;
+                (255.0 * style.opacity * shifted * outside * side_fade).round() as u8;
         }
     }
     // Leave a transparent perimeter so GL's clamped texture edge cannot streak.
@@ -445,7 +460,7 @@ fn export_cartridge_shadow_comparison() {
         }
         png(&dir.join(format!("{}-{name}.png",scene.name)),w*2,h,&combined);
         }
-        println!("{}: OFF / V4 / V5 / V6.4, production compositor, {} cached mould/material pair(s)",scene.name,cast_cache.len());
+        println!("{}: OFF / V4 / V5 / V6.5, production compositor, {} cached mould/material pair(s)",scene.name,cast_cache.len());
     }
     audit_gb_contours(&surface);
     if !focus_gb { audit_all_moulds(&surface, &dir); }
@@ -463,7 +478,7 @@ fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
         ("gbc", Platform::Gbc, Outline::Rounded, Body::Gb(GbShell::Rounded)),
     ];
     fixtures.extend(HomeMould::ALL.map(|m| (m.name(), m.platform(), m.outline(), Body::Home(m))));
-    let mut report = String::from("V6.4 preview audit\n29 shapes, 15 systems, 4 themes, 2 shell finishes.\nEach comparison: shadow OFF left / V6.4 ON right.\nChecks: opaque RGB export; no pixel brightened by shadow; shell interiors unchanged.\nGB/GBC additionally checked for continuous shadows around real contours, with no horizontal cut at the lower corners, across sizes, subpixel positions and 1x/1.333x densities.\n\n");
+    let mut report = String::from("V6.5 preview audit\n29 shapes, 15 systems, 4 themes, 2 shell finishes.\nEach comparison: shadow OFF left / V6.5 ON right.\nChecks: opaque RGB export; no pixel brightened by shadow; shell interiors unchanged.\nGB/GBC: upper sides identical to OFF, smooth transition into the lower shadow, no horizontal cut at the corners; selected/neighbour sizes, subpixel positions, 1x/1.333x densities.\n\n");
     let mut cases = 0;
     for (name, platform, outline, expected_body) in fixtures {
         let mut gpu = Compositor::new(surface).unwrap();
@@ -560,9 +575,9 @@ fn audit_all_moulds(surface: &TestEgl, dir: &Path) {
     fs::write(dir.join("audit.txt"), report).unwrap();
 }
 
-// Regress both the bright contour gap and the V6.3 horizontal cut. Inspect the
-// actual GPU-filtered shadow around the bitmap contour, including the lower
-// corners, at the selected/neighbour sizes and fractional carousel positions.
+// Regress both V6.4's side-contrast rim and V6.3's horizontal cut. Compare the
+// real composited sides against OFF, and inspect the filtered lower corners
+// at the selected/neighbour sizes and fractional carousel positions.
 fn audit_gb_contours(surface: &TestEgl) {
     let mut cases = 0;
     for density in [1.0, 4.0 / 3.0] {
@@ -610,13 +625,15 @@ fn audit_gb_contours(surface: &TestEgl) {
                         let right = (0..cw as usize).rfind(inside).unwrap();
                         (left, right)
                     };
-                    // A shadow must reach both antialiased edges: an uncovered
-                    // strip between shell and shadow reads as a light outline.
-                    for py in (y + h * 0.4) as usize..(y + h * 0.85) as usize {
-                        let (left, right) = bounds(py);
-                        for px in [left - 2, left - 1, right + 1, right + 2] {
-                            assert!(at(&shadow_frame, px, py) <= 245,
-                                "{context}: shadow gap alongside contour at {px},{py}");
+                    // Above the lower fade, the shell, its antialiased contour
+                    // AND the adjacent background must match OFF exactly. A
+                    // no-brightening check alone cannot catch a contrast rim.
+                    let unchanged_until = (y + h - SIDE_FADE_ABOVE - 1.0).floor() as usize;
+                    for py in 0..unchanged_until {
+                        for px in 0..cw as usize {
+                            let i = (py * cw as usize + px) * 4;
+                            assert_eq!(&off[i..i+3], &on[i..i+3],
+                                "{context}: changed upper side/background at {px},{py}");
                         }
                     }
                     // Outside the two lower corners, a continuous Gaussian
@@ -625,7 +642,7 @@ fn audit_gb_contours(surface: &TestEgl) {
                     let (left, right) = bounds((y + h * 0.85) as usize);
                     let mut corner_samples = 0;
                     let mut upper_shadow = 0;
-                    for py in (y + h - 7.0) as usize..(y + h + 7.0) as usize {
+                    for py in unchanged_until..(y + h + SIDE_FADE_BELOW + 7.0) as usize {
                         for px in (left - 6..left + 3).chain(right - 2..right + 7) {
                             if at(&coverage, px, py) >= 250 && at(&coverage, px, py + 1) >= 250 {
                                 let a = at(&shadow_frame, px, py);
@@ -652,5 +669,5 @@ fn audit_gb_contours(surface: &TestEgl) {
         });
     }
     assert_eq!(cases, 32);
-    println!("GB/GBC contours: {cases} cases passed; no side gaps or abrupt corner steps, solid/clear, selected/neighbour sizes, fractional positions, 1x and 1.333x densities");
+    println!("GB/GBC contours: {cases} cases passed; upper sides/background equal OFF, gradual lower-corner transition, solid/clear, selected/neighbour sizes, fractional positions, 1x and 1.333x densities");
 }
