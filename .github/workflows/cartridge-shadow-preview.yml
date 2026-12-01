@@ -1,7 +1,7 @@
-name: Cartridge shadow preview
+name: Native V6.5 vs PR151 shadow preview
 on:
   push:
-    branches: ['preview/cartridge-shadows', 'dev/3.2.3']
+    branches: ['preview/shadows-v65-vs-pr151']
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,12 +19,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Mesa EGL
         run: bash .github/scripts/apt-install.sh libegl-dev libgl1-mesa-dri
-      - name: Render carousel and audit every cartridge shape across themes
-        run: SHADOW_PREVIEW_DIR="$RUNNER_TEMP/cartridge-shadows" cargo test --locked -p slot-ui --test cartridge_shadow_preview -- --nocapture
+      - name: Render identical production carousels with both shadow engines
+        run: SHADOW_PR151_DIR="$RUNNER_TEMP/cartridge-shadows" cargo test --locked -p slot-ui --test shadow_pr151_comparison -- --nocapture
       - uses: actions/upload-artifact@v6
         with:
-          name: cartridge-shadow-comparisons
+          name: v65-vs-pr151-native
           path: |
             ${{ runner.temp }}/cartridge-shadows/**/*.png
-            ${{ runner.temp }}/cartridge-shadows/audit.txt
           if-no-files-found: error
