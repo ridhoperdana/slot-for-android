@@ -1541,6 +1541,7 @@ class MainActivity : Activity() {
                     raLaunchPending = false
                     raPendingGameNotice?.let { raAchievementOverlay.push(it) }
                     raPendingGameNotice = null
+                    raAchievementOverlay.previewSamples()
                 } else if (!gameActive && raWasPlaying) {
                     raLaunchPending = false
                     raPendingGameNotice = null

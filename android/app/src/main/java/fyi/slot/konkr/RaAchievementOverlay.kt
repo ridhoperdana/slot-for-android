@@ -461,6 +461,18 @@ internal class RaAchievementOverlay(
         }
     }
 
+    /** PREVIEW BUILD ONLY: sample unlocks after a game's own notice. */
+    fun previewSamples() {
+        push(Notice("Sky High", "Reach stage 4 without losing a balloon", true, null, awardId = 990001L))
+        handler.postDelayed({ acknowledge(990001L, false) }, 2600L)
+        push(Notice("Pop Star", "Pop 50 balloons in one flight", true, null,
+            awardId = 990002L, offlineEarned = true))
+        acknowledged.add(990003L)
+        push(Notice("A Very Long Achievement Name To Check Ellipsis",
+            "A long description, to see how the card behaves at its widest on this screen", true, null,
+            awardId = 990003L))
+    }
+
     fun acknowledge(id: Long, deferred: Boolean) {
         if (id <= 0L || !acknowledged.add(id)) return
         while (acknowledged.size > 256) acknowledged.remove(acknowledged.first())
