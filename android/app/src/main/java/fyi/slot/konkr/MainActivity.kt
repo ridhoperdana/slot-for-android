@@ -126,6 +126,7 @@ class MainActivity : Activity() {
     }
 
     external fun nativeSurfaceCreated(): Boolean
+    external fun nativeTrimMemory(level: Int)
     external fun nativeSurfaceChanged(width: Int, height: Int)
     external fun nativeSetPanelSize(width: Int, height: Int)
     external fun nativeSetDevice(name: String, model: String)
@@ -5599,6 +5600,22 @@ class MainActivity : Activity() {
      *  button, which slot. (the home app) answers itself: no suspend, the
      *  eject carries on as smoothly as SELECT + START. */
     private var homeHoldPause = false
+
+    // Running low while Slot is in front (TRIM_MEMORY_RUNNING_*: 5, 10, 15):
+    // the shelf's far cart faces give their GPU memory back on the GL
+    // thread. Background levels are left alone: the GL thread is paused
+    // then, and trimming on return would only make the shelf redraw.
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level !in android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE..
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) return
+        if (!::view.isInitialized || !resumed) return
+        SlotLog.i(TAG, "onTrimMemory($level): releasing far cart faces")
+        view.queueEvent {
+            try { nativeTrimMemory(level) } catch (_: UnsatisfiedLinkError) {}
+        }
+    }
 
     override fun onPause() {
         stopRumble()

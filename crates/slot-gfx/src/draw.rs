@@ -98,6 +98,10 @@ pub struct Sprites {
     // Cast shadows are physical black coverage, never palette-remapped ink.
     shadow_textures: Vec<bool>,
     continuous_textures: Vec<bool>,
+    /// Textures whose pixels the caller can draw again (cart labels): no CPU
+    /// recovery copy is kept. A lost context brings them back as 1x1
+    /// transparent placeholders until the caller uploads them again.
+    volatile_textures: Vec<bool>,
     grid: [f32; 2],
     recovery: Option<Vec<TexturePixels>>,
     u_rect: gl::types::GLint,
@@ -136,12 +140,17 @@ impl Sprites {
             .as_ref()
             .ok_or_else(|| GfxError::Context("texture recovery was not enabled".into()))?;
         // Upload first without allocating a second CPU copy of every texture.
-        for p in pixels {
+        for (i, p) in pixels.iter().enumerate() {
+            if self.volatile_textures.get(i).copied().unwrap_or(false) {
+                target.push(1, 1, &[0; 4], p.filter);
+                continue;
+            }
             p.rgba.with_rgba(|rgba| target.push(p.w, p.h, rgba, p.filter))
                 .map_err(GfxError::Context)?;
         }
         target.shadow_textures.clone_from(&self.shadow_textures);
         target.continuous_textures.clone_from(&self.continuous_textures);
+        target.volatile_textures.clone_from(&self.volatile_textures);
         target.recovery = Some(pixels.clone());
         Ok(())
     }
@@ -153,6 +162,7 @@ impl Sprites {
         self.recovery.is_some().hash(hash);
         self.shadow_textures.hash(hash);
         self.continuous_textures.hash(hash);
+        self.volatile_textures.hash(hash);
         if let Some(pixels) = &self.recovery {
             pixels.len().hash(hash);
             for p in pixels {
@@ -212,6 +222,7 @@ impl Sprites {
             sizes: Vec::new(),
             shadow_textures: Vec::new(),
             continuous_textures: Vec::new(),
+            volatile_textures: Vec::new(),
             grid: [1.0, 1.0],
             recovery: None,
             u_rect,
@@ -251,13 +262,37 @@ impl Sprites {
         self.push(w, h, rgba, gl::NEAREST)
     }
 
+    /// A texture the caller can always draw again (a cart's label from the
+    /// face cache): its pixels live only on the GPU, never as a CPU recovery
+    /// copy. After a context loss it comes back as a 1x1 transparent texture.
+    pub fn create_volatile_texture(&mut self, w: u32, h: u32, rgba: &[u8]) -> TexId {
+        self.push_with(w, h, rgba, gl::LINEAR, true)
+    }
+
+    pub fn is_volatile(&self, id: TexId) -> bool {
+        self.volatile_textures.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Give a texture's GPU memory back but keep its id for reuse: it is 1x1
+    /// transparent until its next update_texture.
+    pub fn release_texture(&mut self, id: TexId) {
+        self.update_texture(id, 1, 1, &[0; 4]);
+    }
+
     fn push(&mut self, w: u32, h: u32, rgba: &[u8], filter: gl::types::GLenum) -> TexId {
+        self.push_with(w, h, rgba, filter, false)
+    }
+
+    fn push_with(&mut self, w: u32, h: u32, rgba: &[u8], filter: gl::types::GLenum, volatile: bool) -> TexId {
         let tex = crate::gl::texture(w, h, filter, gl::CLAMP_TO_EDGE, gl::RGBA, Some(rgba));
         self.textures.push(tex);
         self.sizes.push((w, h));
         self.shadow_textures.push(false);
         self.continuous_textures.push(false);
+        self.volatile_textures.push(volatile);
         if let Some(pixels) = &mut self.recovery {
+            // Volatile: an empty placeholder keeps the indices aligned.
+            let rgba: &[u8] = if volatile { &[] } else { rgba };
             pixels.push(TexturePixels {
                 w,
                 h,
@@ -278,10 +313,11 @@ impl Sprites {
         if let Some(size) = self.sizes.get_mut(id.0) {
             *size = (w, h);
         }
+        let volatile = self.volatile_textures.get(id.0).copied().unwrap_or(false);
         if let Some(pixels) = self.recovery.as_mut().and_then(|r| r.get_mut(id.0)) {
             pixels.w = w;
             pixels.h = h;
-            pixels.rgba = RecoveryPixels::new(rgba);
+            if !volatile { pixels.rgba = RecoveryPixels::new(rgba); }
         }
         unsafe {
             gl::BindTexture(gl::TEXTURE_2D, *tex);
@@ -310,7 +346,8 @@ impl Sprites {
         if w == 0 || h == 0 || x + w > tw || y + h > th || rgba.len() < (w * h * 4) as usize {
             return;
         }
-        if let Some(pixels) = self.recovery.as_ref().and_then(|r| r.get(id.0)) {
+        let volatile = self.volatile_textures.get(id.0).copied().unwrap_or(false);
+        if let Some(pixels) = self.recovery.as_ref().and_then(|r| r.get(id.0)).filter(|_| !volatile) {
             pixels.rgba.patch(tw, x, y, w, h, rgba);
         }
         unsafe {

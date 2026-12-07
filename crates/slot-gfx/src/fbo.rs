@@ -265,6 +265,21 @@ impl Compositor {
         self.sprites.create_texture_nearest(w, h, rgba)
     }
 
+    /// A texture the caller can redraw (cart labels): GPU-only, no CPU
+    /// recovery copy. After a context loss it is a 1x1 transparent texture.
+    pub fn create_volatile_texture(&mut self, w: u32, h: u32, rgba: &[u8]) -> TexId {
+        self.sprites.create_volatile_texture(w, h, rgba)
+    }
+
+    pub fn is_volatile(&self, id: TexId) -> bool {
+        self.sprites.is_volatile(id)
+    }
+
+    /// Free a texture's GPU pixels but keep its id for the next update.
+    pub fn release_texture(&mut self, id: TexId) {
+        self.sprites.release_texture(id);
+    }
+
     pub fn update_texture(&mut self, id: TexId, w: u32, h: u32, rgba: &[u8]) {
         self.sprites.update_texture(id, w, h, rgba);
     }

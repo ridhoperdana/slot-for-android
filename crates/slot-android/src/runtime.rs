@@ -44,6 +44,9 @@ use slot_ui::menu_style::{self, menu_ground, PILL_H, PILL_LEFT, PILL_R, PILL_RIG
 /// using the face's logical `w`/`h`; only the texel count differs.
 trait FaceTextures {
     fn create_face(&mut self, face: &impl slot_ui::Face) -> slot_gfx::TexId;
+    /// A face drawn again from the cart face cache on demand (shelf
+    /// labels): GPU-only, with no CPU recovery copy.
+    fn create_volatile_face(&mut self, face: &impl slot_ui::Face) -> slot_gfx::TexId;
     fn update_face(&mut self, tex: slot_gfx::TexId, face: &impl slot_ui::Face);
 }
 
@@ -51,6 +54,11 @@ impl FaceTextures for Compositor {
     fn create_face(&mut self, face: &impl slot_ui::Face) -> slot_gfx::TexId {
         let (w, h) = face.texels();
         self.create_texture(w, h, face.rgba())
+    }
+
+    fn create_volatile_face(&mut self, face: &impl slot_ui::Face) -> slot_gfx::TexId {
+        let (w, h) = face.texels();
+        self.create_volatile_texture(w, h, face.rgba())
     }
 
     fn update_face(&mut self, tex: slot_gfx::TexId, face: &impl slot_ui::Face) {
@@ -303,6 +311,9 @@ fn cyclic_distance(a: usize, b: usize, len: usize) -> usize {
 }
 // Leave headroom for in-flight uploads and newly created collection racks.
 const CART_IDLE_PREFETCH_CAP: usize = 120;
+/// Carts each side of the selected one whose faces stay on the GPU while
+/// a game runs or Android asks for memory: the eject shows them at once.
+const GAME_FACE_RADIUS: i32 = 6;
 /// Carts asked for ahead of the screen while the shelf moves.
 const CART_LOOK_AHEAD: i32 = 6;
 /// The shelf at rest this long: its carts go into the disk cache.
@@ -1867,6 +1878,11 @@ struct Engine {
     has_library: bool,
     library_has_games: bool,
     texture_cache: VecDeque<(usize, usize, slot_gfx::TexId)>,
+    /// Shelf face textures given back (in a game, on memory pressure or
+    /// after a lost context): 1x1 on the GPU, reused before creating more.
+    free_faces: Vec<slot_gfx::TexId>,
+    /// The shelf's far faces were given back for the game running now.
+    faces_trimmed_for_game: bool,
     cast_shadows: std::collections::HashMap<slot_ui::cartridge_shadow::RenderShadowKey, slot_ui::cartridge_shadow::CastShadow>,
     /// Labels that arrived (the label search, RomM), each redrawn on its
     /// cart one per frame when the shelf isn't moving: no wait for a still
@@ -2065,9 +2081,9 @@ struct Engine {
     slot_dark_faces: (slot_gfx::TexId, slot_gfx::TexId),
     /// Every console's slot bar in the current appearance's bar theme.
     home_slot_faces: [(slot_gfx::TexId, slot_gfx::TexId); slot_ui::bitmaps::CONSOLE_SLOTS],
-    /// The console bars in the three bar themes, made once like slot.'s own.
-    home_slot_themes: [[(slot_gfx::TexId, slot_gfx::TexId); slot_ui::bitmaps::CONSOLE_SLOTS];
-        slot_ui::bitmaps::BAR_THEMES],
+    /// The bar theme home_slot_faces hold (Appearance::bar_theme). Only that
+    /// one is on the GPU; a theme switch redraws the same textures.
+    home_slot_theme: usize,
     /// Whether the footer's clock and percent textures are inked black.
     footer_inked_dark: bool,
     /// What closes those slots' holes (none for the Famicom's open slot).
@@ -2413,8 +2429,6 @@ impl Engine {
         // panel, not stretched. Set both before the first face is built.
         slot_gfx::set_canvas_for_panel(size);
         slot_ui::density::set_scale(size.1 as f32 / OUT_H as f32);
-        // The slot bars and bezels decode on worker threads while GL starts.
-        let start_pixels = start_pixels();
         let device = crate::settings::Device {
             konkr: is_konkr(),
             retroid_pocket_classic: RPC_DEFAULT_RESPONSIVE.load(Ordering::Acquire),
@@ -2423,6 +2437,10 @@ impl Engine {
         let mut settings = PATHS.lock().unwrap_or_else(|e| e.into_inner())
             .as_ref().map(|(root, _)| Settings::load_for_device(root, device))
             .unwrap_or_else(|| Settings::first_install_defaults_for_device(device));
+        // The slot bars and bezels decode on worker threads while GL starts.
+        // Only the chosen bar theme: the other two are drawn on a switch.
+        let home_slot_theme = settings.appearance.bar_theme();
+        let start_pixels = start_pixels(home_slot_theme);
         settings.own_bezels_by_room(size);
         settings.bezels_3_2_by_room(size);
         settings.bezels_3_2_2_by_room(size);
@@ -2476,7 +2494,7 @@ impl Engine {
             .is_some_and(|root| root.join("Config/theme.txt").exists());
         let mut pixels = start_pixels.join().unwrap_or_else(|_| {
             crate::log_warn("start pictures decoded on the GL thread (a worker failed)");
-            StartJob::all().iter().map(StartJob::make).collect()
+            StartJob::all(home_slot_theme).iter().map(StartJob::make).collect()
         }).into_iter();
         let mut upload = |gpu: &mut Compositor| match pixels.next().expect("every start picture decoded") {
             StartPicture::Texture(rgba, w, h) => gpu.create_texture(w, h, &rgba),
@@ -2487,10 +2505,9 @@ impl Engine {
         let slot_dark_faces = (upload(&mut gpu), upload(&mut gpu));
         let slot_light_faces = (upload(&mut gpu), upload(&mut gpu));
         let footer_inked_dark_at_start = settings.appearance == crate::settings::Appearance::Light;
-        let home_slot_themes = [0usize, 1, 2].map(|_| [(); slot_ui::bitmaps::CONSOLE_SLOTS]
-            .map(|_| (upload(&mut gpu), upload(&mut gpu))));
+        let home_slot_faces = [(); slot_ui::bitmaps::CONSOLE_SLOTS]
+            .map(|_| (upload(&mut gpu), upload(&mut gpu)));
         steps.mark("slot bars");
-        let home_slot_faces = home_slot_themes[settings.appearance.bar_theme()];
         // The home consoles' bars are open recesses like the GB/GBA bar
         // (Siham 2026-11-02): no flap or doors close them any more.
         let home_closers: [Option<slot_ui::SlotCloser>; 4] = [None; 4];
@@ -2850,12 +2867,13 @@ impl Engine {
         let has_multiple_systems = shelves.iter().filter(|s| !s.carts.is_empty()).count() > 1;
         steps.mark("rest");
         crate::game::log_launch_timing(&steps.line());
-        // All themes stay preloaded. Pack only the static CPU recovery copies
-        // after startup uploads, not on the GL thread or for live cart faces.
+        // Only the chosen bar theme is on the GPU (memory: the three took
+        // 102 bar textures). Pack only the static CPU recovery copies after
+        // startup uploads, not on the GL thread or for live cart faces.
         if let Some(tex) = wallpaper_texture { gpu.pack_static_recovery(tex); }
         for (back, front) in std::iter::once(slot_dark_faces)
             .chain(std::iter::once(slot_light_faces))
-            .chain(home_slot_themes.iter().flatten().copied()) {
+            .chain(home_slot_faces.iter().copied()) {
             gpu.pack_static_recovery(back);
             gpu.pack_static_recovery(front);
         }
@@ -2925,6 +2943,8 @@ impl Engine {
             has_library: library.is_some(),
             library_has_games: library.is_some_and(|entries| !entries.is_empty()),
             texture_cache: VecDeque::new(),
+            free_faces: Vec::new(),
+            faces_trimmed_for_game: false,
             cast_shadows: std::collections::HashMap::new(),
             relabel: VecDeque::new(),
             relabelled: Vec::new(),
@@ -3053,7 +3073,7 @@ impl Engine {
             slot_faces,
             slot_dark_faces,
             home_slot_faces,
-            home_slot_themes,
+            home_slot_theme,
             footer_inked_dark: footer_inked_dark_at_start,
             home_closers,
             slot_light_faces,
@@ -6552,6 +6572,77 @@ impl Engine {
         }).is_ok() { self.picker_pce_rx = Some(rx); }
     }
 
+    /// Shelf faces given back to the GPU, all of them or all but the ones
+    /// within `keep` carts of each shelf's selection. Textures in use by a
+    /// flight, a leaving cart or a label scene stay: their ids must not be
+    /// handed to another cart while still drawn. The rest are kept for
+    /// reuse; prepare_visible asks the raster workers for them again.
+    pub(crate) fn release_cart_faces(&mut self, keep: Option<i32>) {
+        let flying = self.studio_flight.map(|f| f.texture());
+        let mut kept = VecDeque::with_capacity(self.texture_cache.len());
+        let mut released = 0usize;
+        for (sid, index, tex) in std::mem::take(&mut self.texture_cache) {
+            let held = flying == Some(tex) || self.leaving.iter().any(|(t, ..)| *t == tex)
+                || self.label_scene_holds(tex);
+            let near = keep.is_some_and(|radius| self.shelves.get(sid)
+                .is_some_and(|shelf| shelf.around(radius).contains(&index)));
+            if held || near { kept.push_back((sid, index, tex)); continue; }
+            if let Some(shelf) = self.shelves.get_mut(sid) {
+                if shelf.face(index) == Some(tex) { shelf.take_face(index); }
+            }
+            self.gpu.release_texture(tex);
+            self.free_faces.push(tex);
+            released += 1;
+        }
+        self.texture_cache = kept;
+        if released > 0 {
+            crate::game::log_launch_timing(&format!(
+                "Released {released} cart faces; kept {}", self.texture_cache.len()));
+        }
+    }
+
+    /// Android's onTrimMemory while Slot is in front: shelf faces away from
+    /// the selection go. Levels as ComponentCallbacks2 (5 moderate, 10 low,
+    /// 15 critical); background levels (20 and up) are not acted on.
+    pub(crate) fn trim_memory(&mut self, level: i32) {
+        const TRIM_MEMORY_RUNNING_MODERATE: i32 = 5;
+        const TRIM_MEMORY_RUNNING_LOW: i32 = 10;
+        const TRIM_MEMORY_UI_HIDDEN: i32 = 20;
+        if level >= TRIM_MEMORY_UI_HIDDEN { return; }
+        if level >= TRIM_MEMORY_RUNNING_LOW {
+            self.release_cart_faces(Some(GAME_FACE_RADIUS));
+        } else if level >= TRIM_MEMORY_RUNNING_MODERATE {
+            self.release_cart_faces(Some(CART_LOOK_AHEAD * 4));
+        }
+    }
+
+    /// After a lost GL context: the shelf faces had no CPU copy and came
+    /// back blank, so all are drawn again from the face cache.
+    pub(crate) fn faces_after_context_loss(&mut self) {
+        self.release_cart_faces(None);
+    }
+
+    /// The home bars on the GPU follow the chosen theme. Only one theme is
+    /// uploaded (the other two are 68 textures); a switch draws the new one
+    /// into the same textures, from the start-picture cache when it can.
+    fn sync_home_slot_theme(&mut self) {
+        let theme = self.settings.appearance.bar_theme();
+        if theme == self.home_slot_theme { return; }
+        self.home_slot_theme = theme;
+        let scale = slot_ui::density::scale();
+        let cache = PATHS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .map(|(root, _)| crate::cart_disk_cache::DiskCache::at(root.join("Cache").join("start-pictures")));
+        let jobs = StartJob::home_bars(theme);
+        let mut textures = self.home_slot_faces.iter().flat_map(|(back, front)| [*back, *front]);
+        for job in &jobs {
+            let Some(tex) = textures.next() else { break };
+            if let StartPicture::Texture(rgba, w, h) = job.make_cached(cache.as_ref(), scale) {
+                self.gpu.update_texture(tex, w, h, &rgba);
+                self.gpu.pack_static_recovery(tex);
+            }
+        }
+    }
+
     fn prepare_visible(&mut self) {
         // During scrolling cap uploads to one per frame and never work on
         // background disk tasks on the OpenGL thread.
@@ -6615,10 +6706,14 @@ impl Engine {
                 }
                 continue
             }
-            let texture = if self.texture_cache.len() >= CART_TEXTURE_CACHE_CAPACITY {
+            let texture = if let Some(tex) = self.free_faces.pop() {
+                // A face given back earlier: its texture is reused first.
+                self.gpu.update_face(tex, &face);
+                tex
+            } else if self.texture_cache.len() >= CART_TEXTURE_CACHE_CAPACITY {
                 // Pin selected +/- one cart from each nonempty shelf (up to
                 // 15 across GBA/GB/GBC/Recents/Favorites). Preserve warm art
-                // while the 96-face LRU bounds shared GPU memory.
+                // while the 160-face LRU bounds shared GPU memory.
                 // Distances wrap: on the first cart the left neighbour is the
                 // last one, and evicting it made it flicker on every upload.
                 // Nothing on screen on the active shelf is ever taken.
@@ -6641,7 +6736,7 @@ impl Engine {
                 self.gpu.update_face(tex, &face);
                 tex
             } else {
-                self.gpu.create_face(&face)
+                self.gpu.create_volatile_face(&face)
             };
             // GB/GBC and transparent plastic use continuous transforms:
             // a native-size snap on only the face causes a one-frame seam.
@@ -10129,7 +10224,7 @@ impl Engine {
     fn cycle_appearance(&mut self, right: bool) {
         self.settings.appearance=self.settings.appearance.step(right);
         menu_style::set_oled(self.settings.appearance == crate::settings::Appearance::Oled);
-        self.home_slot_faces=self.home_slot_themes[self.settings.appearance.bar_theme()];
+        self.sync_home_slot_theme();
         let custom_colours = PATHS.lock().unwrap_or_else(|e| e.into_inner())
             .as_ref().is_some_and(|(root,_)|
                 root.join("Config/theme.txt").is_file());
@@ -11538,6 +11633,13 @@ impl Engine {
     }
     fn draw(&mut self, vsync_frame_ns: i64, mut on_pcm_ready: impl FnMut()) {
         if !self.gpu.graphics_ready() { return; }
+        self.sync_home_slot_theme();
+        // A game owns the screen: the shelf's far labels give their GPU
+        // memory back (drawn again from the face cache after the game).
+        if self.game.is_some() != self.faces_trimmed_for_game {
+            self.faces_trimmed_for_game = self.game.is_some();
+            if self.faces_trimmed_for_game { self.release_cart_faces(Some(GAME_FACE_RADIUS)); }
+        }
         self.update_menu_palette();
         // Includes Slot-side input/menu/RA/status preparation in "other_us".
         // The enclosing JNI caller's library gate and later EGL swap remain
@@ -13655,24 +13757,28 @@ enum StartJob { Band(&'static [u8]), ConsoleBand(&'static [u8],usize,bool), Beze
 enum StartPicture { Texture(Vec<u8>, u32, u32), Face(slot_ui::CartFace) }
 
 impl StartJob {
-    fn all() -> Vec<StartJob> {
-        use slot_ui::bitmaps::{home_slot_png, slot_bar_png};
+    /// The start pictures, with the home bars of one theme only.
+    fn all(theme: usize) -> Vec<StartJob> {
+        use slot_ui::bitmaps::slot_bar_png;
         let mut jobs = Vec::new();
         for light in [false, true] {
             let (back, front) = slot_bar_png(light);
             jobs.extend([StartJob::Band(back), StartJob::Band(front)]);
         }
-        for theme in 0..3 {
-            for family in 0..slot_ui::bitmaps::CONSOLE_SLOTS {
-                let (back, front) = home_slot_png(family, theme);
-                jobs.extend([StartJob::ConsoleBand(back,family,false), StartJob::ConsoleBand(front,family,true)]);
-            }
-        }
+        jobs.extend(StartJob::home_bars(theme));
         jobs.extend([StartJob::Bezel(false), StartJob::Bezel(true)]);
         jobs.extend([StartJob::Shadow(None), StartJob::Shadow(Some(GbShell::Notched)),
             StartJob::Shadow(Some(GbShell::Rounded))]);
         jobs.extend(slot_ui::HomeMould::ALL.map(StartJob::HomeShadow));
         jobs
+    }
+
+    /// One theme's home console bars, back then front for each family.
+    fn home_bars(theme: usize) -> Vec<StartJob> {
+        (0..slot_ui::bitmaps::CONSOLE_SLOTS).flat_map(|family| {
+            let (back, front) = slot_ui::bitmaps::home_slot_png(family, theme);
+            [StartJob::ConsoleBand(back,family,false), StartJob::ConsoleBand(front,family,true)]
+        }).collect()
     }
 
     fn make(&self) -> StartPicture {
@@ -13755,13 +13861,13 @@ impl StartJob {
 }
 
 /// Makes StartJob::all() on up to four threads; joined once GL is up.
-fn start_pixels() -> std::thread::JoinHandle<Vec<StartPicture>> {
+fn start_pixels(theme: usize) -> std::thread::JoinHandle<Vec<StartPicture>> {
     let scale = slot_ui::density::scale();
     let cache = PATHS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         .map(|(root, _)| crate::cart_disk_cache::DiskCache::at(root.join("Cache").join("start-pictures")));
     std::thread::spawn(move || {
         let cache = cache.as_ref();
-        let jobs = StartJob::all();
+        let jobs = StartJob::all(theme);
         let n = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
         let mut out: Vec<Option<StartPicture>> = (0..jobs.len()).map(|_| None).collect();
         std::thread::scope(|scope| {

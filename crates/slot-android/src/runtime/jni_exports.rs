@@ -48,6 +48,8 @@ pub extern "system" fn Java_fyi_slot_konkr_MainActivity_nativeSurfaceCreated(
                     engine.gpu.upload_game_sized(session.frame(), size);
                 }
             }
+            // Shelf labels keep no CPU copy: drawn again from the face cache.
+            engine.faces_after_context_loss();
             engine.last = Instant::now();
             engine.game_accum = 0.0;
             engine.ra_clock.reset();
@@ -1123,6 +1125,19 @@ pub extern "system" fn Java_fyi_slot_konkr_MainActivity_nativeRotateDelays<'a>(
 pub extern "system" fn Java_fyi_slot_konkr_MainActivity_nativeLidStep(
     _env: *mut c_void, _this: *mut c_void,
 ) { push(Input::LidStep); }
+
+/// Android's onTrimMemory, on the GL thread: shelf faces away from the
+/// selection give their GPU memory back.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fyi_slot_konkr_MainActivity_nativeTrimMemory(
+    _env: *mut c_void, _this: *mut c_void, level: jint,
+) {
+    ENGINE.with(|holder| {
+        if let Some(engine) = holder.borrow_mut().as_mut() {
+            if engine.gpu.graphics_ready() { engine.trim_memory(level); }
+        }
+    });
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_fyi_slot_konkr_MainActivity_nativeSuspend(
