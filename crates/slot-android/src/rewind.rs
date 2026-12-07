@@ -7,7 +7,6 @@ pub struct Rewind {
     cur: Option<Vec<u8>>,
     deltas: VecDeque<Vec<u8>>,
     bytes: usize,
-    scratch: Vec<u8>,
 }
 
 impl Rewind {
@@ -17,23 +16,30 @@ impl Rewind {
             cur: None,
             deltas: VecDeque::new(),
             bytes: 0,
-            scratch: Vec::new(),
         }
     }
 
     pub fn push(&mut self, state: &[u8]) {
-        let Some(prev) = self.cur.replace(state.to_vec()) else {
+        self.push_owned(state.to_vec());
+    }
+
+    /// As push, keeping `state` itself as the newest snapshot: no copy of
+    /// a whole save state per capture (the worker owns what it is sent).
+    pub fn push_owned(&mut self, state: Vec<u8>) {
+        let len = state.len();
+        let Some(mut prev) = self.cur.replace(state) else {
             return;
         };
-        if prev.len() != state.len() {
+        if prev.len() != len {
             self.deltas.clear();
             self.bytes = 0;
             return;
         }
-        self.scratch.clear();
-        self.scratch
-            .extend(prev.iter().zip(state).map(|(a, b)| a ^ b));
-        let entry = lz4_flex::compress(&self.scratch);
+        // The delta is made in place in the old snapshot, now unused.
+        if let Some(state) = self.cur.as_deref() {
+            for (a, b) in prev.iter_mut().zip(state) { *a ^= b; }
+        }
+        let entry = lz4_flex::compress(&prev);
         self.bytes += entry.len();
         self.deltas.push_back(entry);
         while self.bytes > self.budget {
@@ -107,7 +113,7 @@ impl RewindThread {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         Msg::Push(state) => {
-                            rewind.push(&state);
+                            rewind.push_owned(state);
                             published.store(rewind.fill(), std::sync::atomic::Ordering::Relaxed);
                         }
                         Msg::Pop(reply) => {
@@ -184,6 +190,19 @@ mod tests {
         assert_eq!(rewind.pop(),Some(state(301)));
         assert_eq!(rewind.pop(),Some(state(300)));
         assert_eq!(rewind.pop(),None);
+    }
+
+    #[test]
+    fn owned_pushes_walk_back_like_borrowed_ones() {
+        let mut owned=Rewind::new(REWIND_BYTES);
+        let mut borrowed=Rewind::new(REWIND_BYTES);
+        for i in 0..40 { owned.push_owned(state(i)); borrowed.push(&state(i)); }
+        assert_eq!(owned.bytes_used(), borrowed.bytes_used());
+        for i in (0..40).rev() {
+            assert_eq!(owned.pop(), Some(state(i)));
+            assert_eq!(borrowed.pop(), Some(state(i)));
+        }
+        assert_eq!(owned.pop(), None);
     }
 
     #[test]
